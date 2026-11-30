@@ -1,6 +1,6 @@
 ---
 name: arqfastrestore
-description: Restore files from Arq 5 and Arq 7 backups with the arqfastrestore CLI. Use to list backup records, find a file across all snapshots (scan to CSV), restore one file or folder from one record (restore-path), restore a selection from a scan CSV, or restore a whole backup, without the Arq app. Handles encrypted backups on a local disk, USB or mount.
+description: Restore files from Arq 5 and Arq 7 backups with the arqfastrestore CLI. Use to list backup records, find a file across all snapshots (scan to CSV), restore one file or folder from one record (restore-path), restore a selection from a scan CSV, or restore a whole backup, or check a backup for damaged blobs (verify), without the Arq app. Handles encrypted backups on a local disk, USB or mount.
 ---
 
 # arqfastrestore
@@ -22,7 +22,8 @@ Rust CLI that reads Arq 5 and Arq 7 backup folders directly (AES-CBC, LZ4/zlib/z
 | What records exist, and when | `list` |
 | Find a file or file type across every snapshot | `scan` then `restore-from-csv` |
 | One file or folder from one point in time (Arq 7) | `restore-path` |
-| Everything in one snapshot | `restore` |
+| Everything in one snapshot | `restore` (add `--verify` to check blob identifiers, Arq 7 only) |
+| Is the backup intact (read-only; exit 0 clean, 2 damage, 1 could not run) | `verify` |
 
 ## Recipes
 
@@ -49,6 +50,10 @@ arqfastrestore restore-from-csv --csv scan.csv --backup-path /path/to/backups/ \
 # 4. A whole snapshot
 arqfastrestore restore --backup-path /path/to/plan-uuid --password-file /path/to/pw \
   --dest /scratch/restore [--timestamp <unix>] [--pack-concurrency N] --dry-run
+
+# 5. Integrity check, read-only; --latest N checks only the newest N records
+arqfastrestore verify --backup-path /path/to/plan-uuid --password-file /path/to/pw \
+  --latest 5 --report /scratch/damaged.csv
 ```
 
 `--record` takes a Unix timestamp from `list`, `latest`, `before:<rfc3339>` (newest record strictly before) or `near:<rfc3339>`. The scan CSV has one row per unique `(path, blob_sha)`; `restore-from-csv` matches on that pair, so an older version is restored as selected.
