@@ -51,7 +51,7 @@
 //! (parents before children) onto the file rows, which makes `snapshot_count`,
 //! `first_seen` and `last_seen` exact.  The path is part of the node key so the
 //! same content at a second path (a copied or renamed directory) is walked too,
-//! from the tree cache rather than from storage.
+//! and read from storage again.
 //!
 //! ## Memory optimizations
 //!
@@ -62,15 +62,10 @@
 //!   backup UUIDs appear in every `Accum` entry but have only 5–20 unique
 //!   values across an entire scan.  A `StringPool` stores one copy of each
 //!   and replaces per-entry `String` fields with `u16` indices.
-//! - **Eager tree serialization**: instead of cloning each parsed `Tree` struct
-//!   into a `pending_cache` Vec (which holds an entire snapshot's worth of
-//!   large heap-allocated structs), we serialize each tree to compact bytes
-//!   immediately after parsing and drop the struct graph.  One `fdatasync`
-//!   per snapshot is still achieved by batching the raw-byte writes.
 //! - **jemalloc**: declared in `main.rs`; returns freed pages to the OS
 //!   aggressively, avoiding glibc arena growth during millions of small allocs.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -79,7 +74,7 @@ use anyhow::{Context, Result};
 use tracing::warn;
 
 use crate::format::arq7::{BlobLoc, Node};
-use crate::restore::{TreeCache, TreeParseFn};
+use crate::restore::TreeParseFn;
 use crate::storage::{BlobReader, DecryptFn};
 
 /// Map from folder UUID → decryption function for that backup set.
@@ -160,10 +155,6 @@ pub struct ScanConfig {
     /// If true, skip directory entries (they have no blob_sha).
     #[allow(dead_code)]
     pub files_only: bool,
-    /// Optional persistent tree cache.  When provided, parsed tree blobs are
-    /// cached so repeated walks of the same snapshot (or different snapshots
-    /// sharing unchanged subtrees) skip the read→decrypt→parse pipeline.
-    pub tree_cache: Option<Arc<TreeCache>>,
 }
 
 /// Compact SHA-256 representation: 32 bytes instead of a 64-char hex String.
@@ -378,6 +369,10 @@ pub fn run_scan<W: Write>(
     // String pool for metadata fields shared across many entries.
     let mut pool = StringPool::new();
 
+    // Trees are read straight from the backup, with no persistent tree cache.
+    // Measured on a 431 GB plan (172 snapshots, filter "*.gitkeep"): 208 s
+    // without a cache, 5399 s with a cold redb cache and 1798 s with a warm
+    // one, same rows. The cache I/O costs more than re-reading the trees.
     let total_snapshots: usize = folders.iter().map(|(_, _, recs)| recs.len()).sum();
     let mut snap_idx = 0usize;
 
@@ -429,22 +424,12 @@ pub fn run_scan<W: Write>(
                 .get(folder_uuid.as_str())
                 .unwrap_or(&config.parse_tree);
 
-            // Pending tree cache entries: store as serialized bytes rather than
-            // cloned Tree structs to avoid holding large heap graphs.
-            // One fdatasync per snapshot is achieved by flushing all at the end.
-            let mut pending_cache_bytes: Vec<(String, Vec<u8>)> = Vec::new();
-            // Ids already queued in this batch: the same tree at another path
-            // misses the graph and the cache (not written yet) and would
-            // otherwise be queued, and later inserted, twice.
-            let mut pending_cache_ids: HashSet<String> = HashSet::new();
-
             let collect_result = collect_into_map(
                 &blob_reader,
                 &root_loc,
                 "",
                 0,
                 parse_tree,
-                config.tree_cache.as_deref(),
                 folder_uuid,
                 local_path,
                 &computer_name,
@@ -453,8 +438,6 @@ pub fn run_scan<W: Write>(
                 config.filter.as_deref(),
                 &mut dedup,
                 &mut pool,
-                &mut pending_cache_bytes,
-                &mut pending_cache_ids,
                 &mut graph,
             );
 
@@ -463,13 +446,6 @@ pub fn run_scan<W: Write>(
                     "scan: error walking snapshot ts={}: {e:#}",
                     record.timestamp
                 );
-            }
-
-            // Flush pending tree cache writes in a single transaction.
-            if let Some(ref cache) = config.tree_cache
-                && !pending_cache_bytes.is_empty()
-            {
-                cache.put_batch_raw(&pending_cache_bytes);
             }
         }
 
@@ -569,7 +545,6 @@ fn collect_into_map(
     path_prefix: &str,
     depth: u32,
     parse_tree: &TreeParseFn,
-    tree_cache: Option<&TreeCache>,
     backup_uuid: &str,
     source_root: &str,
     computer_name: &str,
@@ -578,11 +553,9 @@ fn collect_into_map(
     filter: Option<&str>,
     map: &mut HashMap<(String, Sha256), Accum>,
     pool: &mut StringPool,
-    pending_cache_bytes: &mut Vec<(String, Vec<u8>)>,
-    pending_cache_ids: &mut HashSet<String>,
     graph: &mut VisitGraph,
 ) -> Result<u32> {
-    // Read and parse the tree blob — check cache first.
+    // Read and parse the tree blob.
     let tree_id = &tree_loc.identifier;
     // Only skip if we have already *successfully* walked this tree.  We must
     // not cache the id before the walk completes: if reading fails (e.g. a
@@ -590,32 +563,15 @@ fn collect_into_map(
     // a healthy blob, and we must not skip it.
     //
     // The node is keyed by path as well as tree id: identical content at
-    // another path is a different node (and is walked, from the cache).
+    // another path is a different node (and is walked).
     if let Some(idx) = graph.lookup(tree_id, path_prefix) {
         graph.nodes[idx as usize].own_skips.record(snapshot_ts);
         return Ok(idx);
     }
-    let tree = if let Some(cache) = tree_cache
-        && let Some(cached) = cache.get(tree_id)
-    {
-        cached
-    } else {
-        let tree_bytes = blob_reader
-            .read_blob(tree_loc)
-            .with_context(|| format!("reading tree blob {tree_id}"))?;
-        let parsed =
-            (parse_tree)(&tree_bytes).with_context(|| format!("parsing tree blob {tree_id}"))?;
-        // Serialize eagerly to bytes and queue for batch write.
-        // This lets us drop the Tree struct immediately instead of cloning it
-        // into a Vec<(String, Tree)> that holds the whole snapshot in memory.
-        if tree_cache.is_some() && pending_cache_ids.insert(tree_id.clone()) {
-            match bitcode::serialize(&parsed) {
-                Ok(encoded) => pending_cache_bytes.push((tree_id.clone(), encoded)),
-                Err(e) => warn!("scan: could not serialize tree {tree_id} for cache: {e:#}"),
-            }
-        }
-        parsed
-    };
+    let tree_bytes = blob_reader
+        .read_blob(tree_loc)
+        .with_context(|| format!("reading tree blob {tree_id}"))?;
+    let tree = (parse_tree)(&tree_bytes).with_context(|| format!("parsing tree blob {tree_id}"))?;
     // Mark as visited only after successful read+parse so that a failed
     // attempt does not permanently block future snapshots with the same id.
     let node_idx = graph.insert(tree_id, path_prefix, depth);
@@ -625,13 +581,8 @@ fn collect_into_map(
             continue;
         }
 
-        let item_path = if path_prefix.is_empty() {
-            name.clone()
-        } else {
-            format!("{path_prefix}/{name}")
-        };
-
         if node.is_tree {
+            let item_path = join_path(path_prefix, &name);
             // Recurse into subdirectory.
             if let Some(ref subtree_loc) = node.tree_blob_loc {
                 match collect_into_map(
@@ -640,7 +591,6 @@ fn collect_into_map(
                     &item_path,
                     depth + 1,
                     parse_tree,
-                    tree_cache,
                     backup_uuid,
                     source_root,
                     computer_name,
@@ -649,8 +599,6 @@ fn collect_into_map(
                     filter,
                     map,
                     pool,
-                    pending_cache_bytes,
-                    pending_cache_ids,
                     graph,
                 ) {
                     Ok(child_idx) => graph.nodes[node_idx as usize].children.push(child_idx),
@@ -658,10 +606,14 @@ fn collect_into_map(
                 }
             }
         } else {
-            // File node: merge into the dedup map immediately.
-            if let Some(sha) = file_fingerprint(&node)
-                && passes_filter(&name, filter)
+            // File node: merge into the dedup map immediately. The filter
+            // matches the filename only, so check it before decoding the
+            // fingerprint or building the path string (most files of a
+            // filtered scan are rejected here).
+            if passes_filter(&name, filter)
+                && let Some(sha) = file_fingerprint(&node)
             {
+                let item_path = join_path(path_prefix, &name);
                 let source_root_idx = pool.intern(source_root);
                 let computer_name_idx = pool.intern(computer_name);
                 let backup_name_idx = pool.intern(backup_name);
@@ -700,6 +652,15 @@ fn collect_into_map(
     }
 
     Ok(node_idx)
+}
+
+/// Path of the entry `name` inside the directory `path_prefix` ("" = root).
+fn join_path(path_prefix: &str, name: &str) -> String {
+    if path_prefix.is_empty() {
+        name.to_owned()
+    } else {
+        format!("{path_prefix}/{name}")
+    }
 }
 
 /// Fingerprint used as the dedup key of a file node: its primary blob SHA, or
@@ -1086,22 +1047,57 @@ mod tests {
     // -----------------------------------------------------------------------
 
     use crate::format::arq7::{BackupRecord, Tree};
+    use crate::restore::TreeCache;
     use crate::storage::Storage;
     use tempfile::tempdir;
 
-    /// Storage that fails every read: tests put every tree in the cache, so a
-    /// read means the scan went to storage when it should not have.
-    struct FailStorage;
+    /// Trees by id. Each id is also the blob path, and the blob bytes are the
+    /// id itself, so [`Fake::parse`] can look the tree up again.
+    #[derive(Clone, Default)]
+    struct Fake(Arc<std::sync::Mutex<HashMap<String, Tree>>>);
 
-    impl Storage for FailStorage {
+    impl Storage for Fake {
         fn read(&self, path: &str) -> Result<Vec<u8>> {
-            anyhow::bail!("unexpected storage read of {path}")
+            if self.0.lock().unwrap().contains_key(path) {
+                Ok(path.as_bytes().to_vec())
+            } else {
+                anyhow::bail!("no such tree {path}")
+            }
         }
         fn list(&self, _path: &str) -> Result<Vec<String>> {
             Ok(Vec::new())
         }
-        fn exists(&self, _path: &str) -> Result<bool> {
-            Ok(false)
+        fn exists(&self, path: &str) -> Result<bool> {
+            Ok(self.0.lock().unwrap().contains_key(path))
+        }
+    }
+
+    impl Fake {
+        fn put(&self, id: &str, nodes: Vec<(&str, Node)>) {
+            let tree = Tree {
+                version: 2,
+                nodes: nodes.into_iter().map(|(n, v)| (n.to_string(), v)).collect(),
+            };
+            self.0.lock().unwrap().insert(id.to_string(), tree);
+        }
+
+        fn parse(&self) -> TreeParseFn {
+            let trees = self.0.clone();
+            Arc::new(move |bytes: &[u8]| {
+                let id = std::str::from_utf8(bytes)?;
+                Ok(trees.lock().unwrap()[id].clone())
+            })
+        }
+
+        /// Write every blob as a file under `root`, for `LocalStorage`.
+        fn write_to(&self, root: &std::path::Path) {
+            for id in self.0.lock().unwrap().keys() {
+                std::fs::write(root.join(id), id).unwrap();
+            }
+        }
+
+        fn reader(&self) -> BlobReader {
+            BlobReader::new(Arc::new(self.clone()), None)
         }
     }
 
@@ -1136,36 +1132,22 @@ mod tests {
         }
     }
 
-    fn put(cache: &TreeCache, id: &str, nodes: Vec<(&str, Node)>) {
-        cache.put(
-            id,
-            &Tree {
-                version: 2,
-                nodes: nodes.into_iter().map(|(n, v)| (n.to_string(), v)).collect(),
-            },
-        );
-    }
-
     type DedupMap = HashMap<(String, Sha256), Accum>;
 
     fn walk_one(
-        cache: &TreeCache,
+        fake: &Fake,
         root_id: &str,
         ts: u64,
         graph: &mut VisitGraph,
         map: &mut DedupMap,
     ) -> Result<u32> {
-        let reader = BlobReader::new(Arc::new(FailStorage), None);
-        let parse: TreeParseFn = Arc::new(|_| anyhow::bail!("parse_tree must not be called"));
         let mut pool = StringPool::new();
-        let mut pending = Vec::new();
         collect_into_map(
-            &reader,
+            &fake.reader(),
             &loc(root_id),
             "",
             0,
-            &parse,
-            Some(cache),
+            &fake.parse(),
             "UUID1",
             "/src",
             "pc",
@@ -1174,18 +1156,16 @@ mod tests {
             None,
             map,
             &mut pool,
-            &mut pending,
-            &mut HashSet::new(),
             graph,
         )
     }
 
     /// Walk `(timestamp, root tree id)` snapshots of one folder, oldest first.
-    fn walk(cache: &TreeCache, snapshots: &[(u64, &str)]) -> DedupMap {
+    fn walk(fake: &Fake, snapshots: &[(u64, &str)]) -> DedupMap {
         let mut graph = VisitGraph::default();
         let mut map = DedupMap::new();
         for &(ts, root) in snapshots {
-            walk_one(cache, root, ts, &mut graph, &mut map).unwrap();
+            walk_one(fake, root, ts, &mut graph, &mut map).unwrap();
         }
         apply_skipped_visits(&graph, &mut map);
         map
@@ -1203,22 +1183,16 @@ mod tests {
 
     #[test]
     fn unchanged_subdirectory_counts_every_snapshot() {
-        let dir_ = tempdir().unwrap();
-        let cache = TreeCache::open(&dir_.path().join("t.redb")).unwrap();
-        put(&cache, "deep", vec![("deep.txt", file('b'))]);
-        put(
-            &cache,
-            "stable",
-            vec![("f.txt", file('a')), ("sub", dir("deep"))],
-        );
+        let fake = Fake::default();
+        fake.put("deep", vec![("deep.txt", file('b'))]);
+        fake.put("stable", vec![("f.txt", file('a')), ("sub", dir("deep"))]);
         for (root, c) in [("r1", '1'), ("r2", '2'), ("r3", '3')] {
-            put(
-                &cache,
+            fake.put(
                 root,
                 vec![("changing.txt", file(c)), ("stable", dir("stable"))],
             );
         }
-        let map = walk(&cache, &[(100, "r1"), (200, "r2"), (300, "r3")]);
+        let map = walk(&fake, &[(100, "r1"), (200, "r2"), (300, "r3")]);
         assert_eq!(stats(&map, "stable/f.txt", 'a'), (3, 100, 300));
         // Two levels below the skipped node: only reachable through inheritance.
         assert_eq!(stats(&map, "stable/sub/deep.txt", 'b'), (3, 100, 300));
@@ -1228,30 +1202,25 @@ mod tests {
 
     #[test]
     fn directory_changing_in_one_snapshot_gives_each_version_its_count() {
-        let dir_ = tempdir().unwrap();
-        let cache = TreeCache::open(&dir_.path().join("t.redb")).unwrap();
-        put(&cache, "d1", vec![("f.txt", file('a'))]);
-        put(&cache, "d2", vec![("f.txt", file('b'))]);
-        put(&cache, "r1", vec![("dir", dir("d1"))]);
-        put(&cache, "r2", vec![("dir", dir("d2"))]);
-        put(&cache, "r3", vec![("dir", dir("d1"))]);
+        let fake = Fake::default();
+        fake.put("d1", vec![("f.txt", file('a'))]);
+        fake.put("d2", vec![("f.txt", file('b'))]);
+        fake.put("r1", vec![("dir", dir("d1"))]);
+        fake.put("r2", vec![("dir", dir("d2"))]);
+        fake.put("r3", vec![("dir", dir("d1"))]);
         // Snapshot 4 has exactly snapshot 3's root: the root itself is skipped.
-        let map = walk(
-            &cache,
-            &[(100, "r1"), (200, "r2"), (300, "r3"), (400, "r3")],
-        );
+        let map = walk(&fake, &[(100, "r1"), (200, "r2"), (300, "r3"), (400, "r3")]);
         assert_eq!(stats(&map, "dir/f.txt", 'a'), (3, 100, 400));
         assert_eq!(stats(&map, "dir/f.txt", 'b'), (1, 200, 200));
     }
 
     #[test]
     fn same_directory_content_at_two_paths_gives_rows_for_both() {
-        let dir_ = tempdir().unwrap();
-        let cache = TreeCache::open(&dir_.path().join("t.redb")).unwrap();
-        put(&cache, "d", vec![("f.txt", file('a'))]);
-        put(&cache, "r1", vec![("a", dir("d")), ("b", dir("d"))]);
-        put(&cache, "r2", vec![("a", dir("d")), ("c", dir("d"))]);
-        let map = walk(&cache, &[(100, "r1"), (200, "r2")]);
+        let fake = Fake::default();
+        fake.put("d", vec![("f.txt", file('a'))]);
+        fake.put("r1", vec![("a", dir("d")), ("b", dir("d"))]);
+        fake.put("r2", vec![("a", dir("d")), ("c", dir("d"))]);
+        let map = walk(&fake, &[(100, "r1"), (200, "r2")]);
         assert_eq!(stats(&map, "a/f.txt", 'a'), (2, 100, 200));
         assert_eq!(stats(&map, "b/f.txt", 'a'), (1, 100, 100));
         assert_eq!(stats(&map, "c/f.txt", 'a'), (1, 200, 200));
@@ -1263,15 +1232,14 @@ mod tests {
         // sub is walked in snapshot 1, skipped via the other parent version in
         // snapshot 2 (own skip) and via parent version 1 in snapshot 3
         // (inherited skip): 3 snapshots in total.
-        let dir_ = tempdir().unwrap();
-        let cache = TreeCache::open(&dir_.path().join("t.redb")).unwrap();
-        put(&cache, "sub", vec![("x.txt", file('a'))]);
-        put(&cache, "p1", vec![("m1", file('1')), ("sub", dir("sub"))]);
-        put(&cache, "p2", vec![("m2", file('2')), ("sub", dir("sub"))]);
-        put(&cache, "r1", vec![("p", dir("p1"))]);
-        put(&cache, "r2", vec![("p", dir("p2"))]);
-        put(&cache, "r3", vec![("p", dir("p1")), ("extra", file('9'))]);
-        let map = walk(&cache, &[(100, "r1"), (200, "r2"), (300, "r3")]);
+        let fake = Fake::default();
+        fake.put("sub", vec![("x.txt", file('a'))]);
+        fake.put("p1", vec![("m1", file('1')), ("sub", dir("sub"))]);
+        fake.put("p2", vec![("m2", file('2')), ("sub", dir("sub"))]);
+        fake.put("r1", vec![("p", dir("p1"))]);
+        fake.put("r2", vec![("p", dir("p2"))]);
+        fake.put("r3", vec![("p", dir("p1")), ("extra", file('9'))]);
+        let map = walk(&fake, &[(100, "r1"), (200, "r2"), (300, "r3")]);
         assert_eq!(stats(&map, "p/sub/x.txt", 'a'), (3, 100, 300));
         assert_eq!(stats(&map, "p/m1", '1'), (2, 100, 300));
         assert_eq!(stats(&map, "p/m2", '2'), (1, 200, 200));
@@ -1279,18 +1247,17 @@ mod tests {
 
     #[test]
     fn unreadable_tree_is_not_marked_visited() {
-        let dir_ = tempdir().unwrap();
-        let cache = TreeCache::open(&dir_.path().join("t.redb")).unwrap();
-        put(&cache, "r1", vec![("bad", dir("late"))]);
-        put(&cache, "r2", vec![("bad", dir("late"))]);
+        let fake = Fake::default();
+        fake.put("r1", vec![("bad", dir("late"))]);
+        fake.put("r2", vec![("bad", dir("late"))]);
         let mut graph = VisitGraph::default();
         let mut map = DedupMap::new();
-        // "late" is in neither cache nor storage: the subtree error is only warned.
-        walk_one(&cache, "r1", 100, &mut graph, &mut map).unwrap();
+        // "late" is not in storage: the subtree error is only warned.
+        walk_one(&fake, "r1", 100, &mut graph, &mut map).unwrap();
         assert!(graph.lookup("late", "bad").is_none());
         // A healthy copy turns up for snapshot 2 and must be walked.
-        put(&cache, "late", vec![("f.txt", file('a'))]);
-        walk_one(&cache, "r2", 200, &mut graph, &mut map).unwrap();
+        fake.put("late", vec![("f.txt", file('a'))]);
+        walk_one(&fake, "r2", 200, &mut graph, &mut map).unwrap();
         apply_skipped_visits(&graph, &mut map);
         assert_eq!(stats(&map, "bad/f.txt", 'a'), (1, 200, 200));
     }
@@ -1355,9 +1322,8 @@ mod tests {
         use crate::restore::csv_restore::{UuidContext, items_from_csv};
 
         let dir_ = tempdir().unwrap();
-        let cache = Arc::new(TreeCache::open(&dir_.path().join("t.redb")).unwrap());
-        put(
-            &cache,
+        let fake = Fake::default();
+        fake.put(
             "r1",
             vec![
                 ("empty1.txt", Node::default()),
@@ -1365,7 +1331,7 @@ mod tests {
                 ("full.txt", file('a')),
             ],
         );
-        put(&cache, "s", vec![("empty2.txt", Node::default())]);
+        fake.put("s", vec![("empty2.txt", Node::default())]);
         let record = BackupRecord {
             timestamp: 100,
             root_tree_blob_loc: Some(loc("r1")),
@@ -1373,7 +1339,8 @@ mod tests {
             arq_version: "arq7".to_string(),
             is_complete: true,
         };
-        let parse: TreeParseFn = Arc::new(|_| anyhow::bail!("parse_tree must not be called"));
+        fake.write_to(dir_.path());
+        let parse = fake.parse();
         let config = ScanConfig {
             storage_root: dir_.path().to_path_buf(),
             storage_root_map: HashMap::new(),
@@ -1382,7 +1349,6 @@ mod tests {
             parse_tree_map: HashMap::new(),
             filter: None,
             files_only: false,
-            tree_cache: Some(cache.clone()),
         };
         let mut out = Vec::new();
         run_scan(
@@ -1418,10 +1384,15 @@ mod tests {
             UuidContext {
                 storage_root: dir_.path().to_path_buf(),
                 decrypt: None,
-                parse_tree: parse,
+                parse_tree: Arc::new(|_| anyhow::bail!("parse_tree must not be called")),
                 records: vec![record],
             },
         );
+        // The restore side reads trees from the tree cache.
+        let cache = Arc::new(TreeCache::open(&dir_.path().join("t.redb")).unwrap());
+        for (id, tree) in fake.0.lock().unwrap().iter() {
+            cache.put(id, tree);
+        }
         let dest = dir_.path().join("restore");
         let (items, not_found) = items_from_csv(&csv_path, &dest, &contexts, Some(&cache)).unwrap();
         assert!(not_found.is_empty(), "{not_found:?}");
@@ -1438,5 +1409,68 @@ mod tests {
                 std::path::PathBuf::from("sub/empty2.txt")
             ]
         );
+    }
+
+    /// Scan one snapshot (`r1` with `a.txt`, `b.mov`, `sub/c.txt`) with `filter`.
+    fn scan_csv(filter: Option<&str>) -> String {
+        let dir_ = tempdir().unwrap();
+        let fake = Fake::default();
+        fake.put("s", vec![("c.txt", file('c'))]);
+        fake.put(
+            "r1",
+            vec![
+                ("a.txt", file('a')),
+                ("b.mov", file('b')),
+                ("sub", dir("s")),
+            ],
+        );
+        let record = BackupRecord {
+            timestamp: 100,
+            root_tree_blob_loc: Some(loc("r1")),
+            local_path: "/src".to_string(),
+            arq_version: "arq7".to_string(),
+            is_complete: true,
+        };
+        fake.write_to(dir_.path());
+        let config = ScanConfig {
+            storage_root: dir_.path().to_path_buf(),
+            storage_root_map: HashMap::new(),
+            decrypt_map: HashMap::new(),
+            parse_tree: fake.parse(),
+            parse_tree_map: HashMap::new(),
+            filter: filter.map(str::to_owned),
+            files_only: false,
+        };
+        let mut out = Vec::new();
+        run_scan(
+            &config,
+            &[("UUID1".to_string(), "/src".to_string(), vec![record])],
+            &HashMap::new(),
+            &mut out,
+        )
+        .unwrap();
+        String::from_utf8(out).unwrap()
+    }
+
+    #[test]
+    fn filtered_scan_lists_only_matching_files_with_unchanged_rows() {
+        let all = scan_csv(None);
+        let filtered = scan_csv(Some("*.txt"));
+        let names = |csv: &str| -> Vec<String> {
+            csv.lines()
+                .skip(1)
+                .filter_map(|l| {
+                    l.split(',')
+                        .find(|c| c.ends_with(".txt") || c.ends_with(".mov"))
+                        .map(str::to_owned)
+                })
+                .collect()
+        };
+        assert_eq!(names(&all).len(), 3, "{all}");
+        assert_eq!(names(&filtered), vec!["a.txt", "sub/c.txt"], "{filtered}");
+        // Every filtered row is byte-identical to its row in the full scan.
+        for line in filtered.lines().skip(1) {
+            assert!(all.lines().any(|l| l == line), "row changed: {line}");
+        }
     }
 }

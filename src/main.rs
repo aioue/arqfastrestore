@@ -315,6 +315,14 @@ enum Commands {
         #[arg(long)]
         verbose: bool,
 
+        /// Tree cache database path (keep it off the backup volume)
+        #[arg(long)]
+        cache_path: Option<String>,
+
+        /// Disable the persistent tree cache
+        #[arg(long)]
+        no_cache: bool,
+
         /// Number of pack files to process concurrently (default: 1)
         #[arg(long, default_value = "1")]
         pack_concurrency: usize,
@@ -572,7 +580,6 @@ fn main() -> Result<()> {
                 parse_tree_map,
                 filter,
                 files_only: true,
-                tree_cache: open_tree_cache(false, None, false)?.map(std::sync::Arc::new),
             };
 
             let stdout = std::io::stdout();
@@ -773,6 +780,8 @@ fn main() -> Result<()> {
             threads,
             dry_run,
             verbose,
+            cache_path,
+            no_cache,
             pack_concurrency,
             verify,
         } => {
@@ -791,6 +800,8 @@ fn main() -> Result<()> {
                 &dest,
                 dry_run,
                 verbose,
+                cache_path,
+                no_cache,
                 pack_concurrency,
                 verify,
             )?;
@@ -897,6 +908,8 @@ fn restore_from_csv(
     dest: &str,
     dry_run: bool,
     verbose: bool,
+    cache_path: Option<String>,
+    no_cache: bool,
     pack_concurrency: usize,
     verify: bool,
 ) -> Result<()> {
@@ -988,7 +1001,7 @@ fn restore_from_csv(
         eprintln!("warning: --verify is not active for any backup set; only the HMAC check runs");
     }
 
-    let cache = open_tree_cache(false, None, verbose)?;
+    let cache = open_tree_cache(no_cache, cache_path, verbose)?;
     let dest_root = PathBuf::from(dest);
 
     let (items, not_found) = items_from_csv(

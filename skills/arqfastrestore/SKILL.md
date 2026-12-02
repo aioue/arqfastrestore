@@ -11,7 +11,7 @@ Rust CLI that reads Arq 5 and Arq 7 backup folders directly (AES-CBC, LZ4/zlib/z
 
 - Restore into a scratch destination that is not the backup volume. `--dest` must be a directory you are happy to fill; never point it at the live source.
 - Passwords: use `--password-file <file>` (one per line) or the `ARQ_PASSWORD` environment variable. Never put a password on the command line, in a commit or in your output. `--password` and `--password-file` are mutually exclusive.
-- Put `--cache-path` (a `trees.redb` file) on local storage, not on the backup volume. Default is `~/.cache/arqfastrestore/`. Use `--no-cache` if the cache looks stale.
+- Put `--cache-path` (a `trees.redb` file) on local storage, not on the backup volume. Default is `~/Library/Caches/arqfastrestore/` on macOS, `~/.cache/arqfastrestore/` on Linux. `restore`, `restore-path` and `restore-from-csv` take both flags; `scan` does not use the cache. Use `--no-cache` if the cache looks stale.
 - Try `--dry-run` first on `restore` and `restore-path`: it resolves everything and writes nothing.
 - `--backup-path` is the plan's UUID directory. `scan` also accepts the parent holding several UUID directories and tries each password against each.
 
@@ -61,7 +61,7 @@ arqfastrestore verify --backup-path /path/to/plan-uuid --password-file /path/to/
 ## Tuning
 
 - `--pack-concurrency 1` (default) for spinning disks, USB and SMB: sequential reads, about 1x read amplification. 4 to 8 for SSDs or fast network storage.
-- The first scan or restore parses every tree blob and fills the cache; later runs on the same backup are much faster.
+- The first restore parses every tree blob and fills the cache; later restores of the same backup are much faster. `scan` never uses the cache.
 - Lower `--threads` when restoring to a slow disk.
 
 ## Troubleshooting

@@ -89,13 +89,9 @@ same path across 300 snapshots appears as one row, not 300.
 
 #### Scan performance
 
-The scan uses a persistent tree cache (same redb database as the restore tree cache).
-The first run reads every tree blob from storage; subsequent runs are nearly instant for
-unchanged subtrees. A `visited_trees` set per backup folder ensures that unchanged
+The scan reads every tree blob straight from the backup and does not use or create the tree cache. On a 431 GB plan (172 snapshots, `--filter "*.gitkeep"`) it took 208 s without a cache, against 5399 s with a cold cache and 1798 s with a warm one, so the cache cost more than it saved.
+A `visited_trees` set per backup folder ensures that unchanged
 directory subtrees shared across hundreds of snapshots are walked only once.
-
-On a 680-snapshot corpus (304 Arq5 + 376 Arq7) with ~555K unique files, a warm-cache
-scan completes in under 5 minutes at ~38 snapshots/second.
 
 ### Restore one file or folder from one record (Arq7)
 
@@ -136,7 +132,7 @@ arqfastrestore restore \
 | `--pack-concurrency` | Pack groups to process in parallel (default: 1; use 4–8 for SSDs) |
 | `--dry-run` | Validate without writing any files |
 | `--verbose` | Print detailed timing and I/O statistics after restore |
-| `--cache-path` | Override tree cache location (default: `~/.cache/arqfastrestore/`) |
+| `--cache-path` | Override tree cache location (default: `~/Library/Caches/arqfastrestore/` on macOS, `~/.cache/arqfastrestore/` on Linux) |
 | `--no-cache` | Disable persistent tree cache |
 | `--verify` | Check every blob's content against its identifier while restoring; Arq 7 encrypted repos only. HMAC is always checked. Also available on `restore-path` and `restore-from-csv`. The identifier formula is calibrated on the repository's root trees first (same as `verify`); if it cannot be reproduced the identifier check is skipped with a warning instead of failing every file. |
 
@@ -263,7 +259,7 @@ arqfastrestore rewrites the restore pipeline from scratch:
 | Cold (no cache) | 94s | — | — |
 | Warm (tree cache hit) | **7s** | 99.8% | 0.80× |
 
-Warm-cache small backups complete in seconds. The tree cache is automatically maintained at `~/.cache/arqfastrestore/trees.redb`.
+Warm-cache small backups complete in seconds. The tree cache is automatically maintained at `trees.redb` in the platform cache directory (`~/Library/Caches/arqfastrestore/` on macOS, `~/.cache/arqfastrestore/` on Linux).
 
 ### How it works
 
@@ -283,7 +279,7 @@ On small backups this achieves a 99%+ cache hit rate. For large backups, sort-by
 
 #### Tree cache
 
-On the first run, arqfastrestore parses every directory tree object from storage and writes them to a persistent local cache (`~/.cache/arqfastrestore/trees.redb`). On subsequent runs the tree walk completes in seconds instead of minutes, since no storage I/O is needed for directory metadata.
+On the first run, arqfastrestore parses every directory tree object from storage and writes them to a persistent local cache (`trees.redb` in `~/Library/Caches/arqfastrestore/` on macOS, `~/.cache/arqfastrestore/` on Linux). On subsequent runs the tree walk completes in seconds instead of minutes, since no storage I/O is needed for directory metadata.
 
 The cache is keyed by content hash, so it automatically stays valid across restores of the same backup. Use `--no-cache` to disable it, or `--cache-path` to relocate it.
 
@@ -304,7 +300,7 @@ For Arq5 backups, pack indexes (which map file SHA1 hashes to pack file location
 | `--threads N` | all CPUs | Rayon worker threads for parallel file restore. Reduce if restoring to a slow disk where parallelism hurts more than it helps. |
 | `--pack-concurrency N` | 1 | Pack groups to process in parallel. Use 1 (default) for spinning disks / SMB to avoid seek overhead. Use 4–8 for SSDs or fast network storage to keep the CPU pipeline saturated. |
 | `--no-cache` | off | Disables the persistent tree cache. Useful if the cache is stale or you want a clean run. |
-| `--cache-path PATH` | `~/.cache/arqfastrestore/` | Relocate the tree and pack index cache, e.g. to a fast local SSD when restoring from a remote share. |
+| `--cache-path PATH` | platform cache dir (see above) | Relocate the tree and pack index cache, e.g. to a fast local SSD when restoring from a remote share. |
 
 The in-memory pack cache size (currently hardcoded at 512 MB) is not yet configurable via CLI.
 

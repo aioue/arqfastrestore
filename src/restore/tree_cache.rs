@@ -164,53 +164,6 @@ impl TreeCache {
         Ok(())
     }
 
-    /// Store multiple trees in the cache given pre-serialized byte blobs.
-    ///
-    /// Callers that have already serialized trees (e.g. to avoid holding large
-    /// `Tree` structs in memory) can use this to flush without re-serializing.
-    /// One `fdatasync` per call.
-    pub fn put_batch_raw(&self, entries: &[(String, Vec<u8>)]) {
-        if entries.is_empty() {
-            return;
-        }
-        if let Err(e) = self.put_batch_raw_inner(entries) {
-            warn!(
-                "tree cache raw batch write failed ({} entries): {e:#}",
-                entries.len()
-            );
-        }
-        self.misses.fetch_add(entries.len(), Ordering::Relaxed);
-    }
-
-    fn put_batch_raw_inner(&self, entries: &[(String, Vec<u8>)]) -> Result<()> {
-        // Chunked non-durable commits, like `put_inner`: one durable commit for
-        // a whole snapshot's trees kept every page dirty in memory, and
-        // flushing per chunk keeps the same durable cadence as `put`.
-        for chunk in entries.chunks(DURABLE_EVERY) {
-            let mut txn = self
-                .db
-                .begin_write()
-                .context("beginning cache raw batch write transaction")?;
-            txn.set_durability(Durability::None);
-            {
-                let mut table = txn.open_table(TREE_TABLE).context("opening tree table")?;
-                for (tree_id, encoded) in chunk {
-                    table
-                        .insert(tree_id.as_str(), encoded.as_slice())
-                        .with_context(|| format!("inserting tree {tree_id} into cache"))?;
-                }
-            }
-            txn.commit()
-                .context("committing cache raw batch write transaction")?;
-            if self.unflushed.fetch_add(chunk.len(), Ordering::Relaxed) + chunk.len()
-                >= DURABLE_EVERY
-            {
-                self.flush()?;
-            }
-        }
-        Ok(())
-    }
-
     /// Print cache statistics to stderr in `key=value` format.
     pub fn print_stats(&self) {
         let hits = self.hits.load(Ordering::Relaxed);
