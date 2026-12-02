@@ -70,7 +70,7 @@
 //! - **jemalloc**: declared in `main.rs`; returns freed pages to the OS
 //!   aggressively, avoiding glibc arena growth during millions of small allocs.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -433,6 +433,10 @@ pub fn run_scan<W: Write>(
             // cloned Tree structs to avoid holding large heap graphs.
             // One fdatasync per snapshot is achieved by flushing all at the end.
             let mut pending_cache_bytes: Vec<(String, Vec<u8>)> = Vec::new();
+            // Ids already queued in this batch: the same tree at another path
+            // misses the graph and the cache (not written yet) and would
+            // otherwise be queued, and later inserted, twice.
+            let mut pending_cache_ids: HashSet<String> = HashSet::new();
 
             let collect_result = collect_into_map(
                 &blob_reader,
@@ -450,6 +454,7 @@ pub fn run_scan<W: Write>(
                 &mut dedup,
                 &mut pool,
                 &mut pending_cache_bytes,
+                &mut pending_cache_ids,
                 &mut graph,
             );
 
@@ -574,6 +579,7 @@ fn collect_into_map(
     map: &mut HashMap<(String, Sha256), Accum>,
     pool: &mut StringPool,
     pending_cache_bytes: &mut Vec<(String, Vec<u8>)>,
+    pending_cache_ids: &mut HashSet<String>,
     graph: &mut VisitGraph,
 ) -> Result<u32> {
     // Read and parse the tree blob — check cache first.
@@ -602,7 +608,7 @@ fn collect_into_map(
         // Serialize eagerly to bytes and queue for batch write.
         // This lets us drop the Tree struct immediately instead of cloning it
         // into a Vec<(String, Tree)> that holds the whole snapshot in memory.
-        if tree_cache.is_some() {
+        if tree_cache.is_some() && pending_cache_ids.insert(tree_id.clone()) {
             match bitcode::serialize(&parsed) {
                 Ok(encoded) => pending_cache_bytes.push((tree_id.clone(), encoded)),
                 Err(e) => warn!("scan: could not serialize tree {tree_id} for cache: {e:#}"),
@@ -644,6 +650,7 @@ fn collect_into_map(
                     map,
                     pool,
                     pending_cache_bytes,
+                    pending_cache_ids,
                     graph,
                 ) {
                     Ok(child_idx) => graph.nodes[node_idx as usize].children.push(child_idx),
@@ -1168,6 +1175,7 @@ mod tests {
             map,
             &mut pool,
             &mut pending,
+            &mut HashSet::new(),
             graph,
         )
     }

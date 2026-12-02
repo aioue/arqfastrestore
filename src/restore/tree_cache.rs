@@ -183,21 +183,31 @@ impl TreeCache {
     }
 
     fn put_batch_raw_inner(&self, entries: &[(String, Vec<u8>)]) -> Result<()> {
-        let txn = self
-            .db
-            .begin_write()
-            .context("beginning cache raw batch write transaction")?;
-        {
-            let mut table = txn.open_table(TREE_TABLE).context("opening tree table")?;
-            for (tree_id, encoded) in entries {
-                table
-                    .insert(tree_id.as_str(), encoded.as_slice())
-                    .with_context(|| format!("inserting tree {tree_id} into cache"))?;
+        // Chunked non-durable commits, like `put_inner`: one durable commit for
+        // a whole snapshot's trees kept every page dirty in memory, and
+        // flushing per chunk keeps the same durable cadence as `put`.
+        for chunk in entries.chunks(DURABLE_EVERY) {
+            let mut txn = self
+                .db
+                .begin_write()
+                .context("beginning cache raw batch write transaction")?;
+            txn.set_durability(Durability::None);
+            {
+                let mut table = txn.open_table(TREE_TABLE).context("opening tree table")?;
+                for (tree_id, encoded) in chunk {
+                    table
+                        .insert(tree_id.as_str(), encoded.as_slice())
+                        .with_context(|| format!("inserting tree {tree_id} into cache"))?;
+                }
+            }
+            txn.commit()
+                .context("committing cache raw batch write transaction")?;
+            if self.unflushed.fetch_add(chunk.len(), Ordering::Relaxed) + chunk.len()
+                >= DURABLE_EVERY
+            {
+                self.flush()?;
             }
         }
-        txn.commit()
-            .context("committing cache raw batch write transaction")?;
-        self.unflushed.store(0, Ordering::Relaxed);
         Ok(())
     }
 

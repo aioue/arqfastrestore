@@ -384,9 +384,10 @@ fn walk_targeted(
             }
         } else if let Some(requests) = requests_by_path.get(&item_path) {
             let node_blob_sha = primary_blob_sha(&node);
+            let node_is_empty = node.item_size == 0 && node.data_blob_locs.is_empty();
 
             for request in requests {
-                if !request_matches_node(request, node_blob_sha.as_deref()) {
+                if !request_matches_node(request, node_blob_sha.as_deref(), node_is_empty) {
                     continue;
                 }
 
@@ -466,7 +467,16 @@ fn primary_blob_sha(node: &Node) -> Option<String> {
         .map(|loc| loc.identifier.to_ascii_lowercase())
 }
 
-fn request_matches_node(request: &RequestedRow, node_blob_sha: Option<&str>) -> bool {
+/// Whether a CSV row selects this version of the file.
+///
+/// A row with an empty blob_sha is how the scan records a zero-byte file, so it
+/// selects only a zero-byte node (`node_is_empty`), never a non-empty version
+/// that happens to live at the same path.
+fn request_matches_node(
+    request: &RequestedRow,
+    node_blob_sha: Option<&str>,
+    node_is_empty: bool,
+) -> bool {
     match (&request.blob_sha, node_blob_sha) {
         (Some(expected), Some(actual)) => {
             // Arq5 SHA1 identifiers are 40 hex chars stored in a 32-byte key,
@@ -477,7 +487,7 @@ fn request_matches_node(request: &RequestedRow, node_blob_sha: Option<&str>) -> 
             e == a
         }
         (Some(_), None) => false,
-        (None, _) => true,
+        (None, _) => node_is_empty,
     }
 }
 
@@ -1077,6 +1087,23 @@ path,blob_sha,sources,action
     }
 
     #[test]
+    fn request_matches_node_empty_sha_selects_only_zero_byte_version() {
+        let request = RequestedRow {
+            row_id: 0,
+            path: "file.txt".to_string(),
+            blob_sha: None,
+            candidate_uuids: vec![],
+            dest_as: None,
+        };
+        // Older zero-byte version: matches.
+        assert!(request_matches_node(&request, None, true));
+        // Newer non-empty version at the same path: must not match.
+        let sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        assert!(!request_matches_node(&request, Some(sha), false));
+        assert!(!request_matches_node(&request, None, false));
+    }
+
+    #[test]
     fn request_matches_node_arq5_zero_padded_sha1() {
         // Arq5 SHA1 stored as 40-char hex in node, but scan CSV has it
         // zero-padded to 64 chars.  Both should match.
@@ -1090,12 +1117,16 @@ path,blob_sha,sources,action
             dest_as: None,
         };
         // Node has the raw 40-char SHA1.
-        assert!(request_matches_node(&request_padded, Some(sha1_raw)));
+        assert!(request_matches_node(&request_padded, Some(sha1_raw), false));
         // Also works the other way (both padded).
-        assert!(request_matches_node(&request_padded, Some(sha1_padded)));
+        assert!(request_matches_node(
+            &request_padded,
+            Some(sha1_padded),
+            false
+        ));
         // Different SHA should not match.
         let other = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-        assert!(!request_matches_node(&request_padded, Some(other)));
+        assert!(!request_matches_node(&request_padded, Some(other), false));
     }
 
     #[test]

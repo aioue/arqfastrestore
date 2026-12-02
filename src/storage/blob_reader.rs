@@ -593,9 +593,19 @@ impl BlobReader {
         Ok(pack[start..end].to_vec())
     }
 
-    /// Decrypt `data` if it starts with the ARQO magic, otherwise pass through.
+    /// Decrypt `data` if it starts with the ARQO magic. Without the magic it
+    /// passes through on an unencrypted plan (no decryptor), but is an error on
+    /// an encrypted plan: plaintext there means a damaged or substituted blob.
+    /// Arq 5 objects may carry a 9-byte "encrypted" prefix before the ARQO
+    /// header; the Arq 5 decryptor strips it, so those go to the decryptor too.
     fn maybe_decrypt(&self, data: Vec<u8>, loc: &BlobLoc) -> Result<Vec<u8>> {
-        if !data.starts_with(ARQO_MAGIC) {
+        if !data.starts_with(ARQO_MAGIC) && !data.starts_with(b"encrypted") {
+            if self.decrypt.is_some() {
+                anyhow::bail!(
+                    "blob {} is not an encrypted object (ARQO magic missing) in an encrypted plan",
+                    loc.identifier
+                );
+            }
             return Ok(data);
         }
 
@@ -913,6 +923,26 @@ mod tests {
         let msg = format!("{err:#}");
         assert!(
             msg.contains("no decryption function was provided"),
+            "unexpected error: {msg}"
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // Plaintext blob in an encrypted plan → error
+    // -------------------------------------------------------------------------
+
+    #[test]
+    fn plaintext_blob_with_decryptor_returns_error() {
+        let mut storage = MockStorage::new();
+        storage.insert("standardobjects/ab/plain", b"plain bytes".to_vec());
+
+        let decrypt: DecryptFn = Arc::new(|_| anyhow::bail!("must not be called"));
+        let reader = BlobReader::new(Arc::new(storage), Some(decrypt));
+        let loc = make_loc("standardobjects/ab/plain", false, 0, 11, 0);
+
+        let msg = format!("{:#}", reader.read_blob(&loc).unwrap_err());
+        assert!(
+            msg.contains("ARQO magic missing"),
             "unexpected error: {msg}"
         );
     }
