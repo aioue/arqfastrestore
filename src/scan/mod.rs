@@ -1307,6 +1307,39 @@ mod tests {
     }
 
     #[test]
+    fn nested_unicode_and_root_files_get_full_paths() {
+        let fake = Fake::default();
+        fake.put("leaf", vec![("f\u{fc}\u{df}.txt", file('a'))]);
+        fake.put("mid", vec![("n\u{e4}me", dir("leaf"))]);
+        fake.put("r1", vec![("top.txt", file('b')), ("d/e", dir("mid"))]);
+        let map = walk(&fake, &[(100, "r1")]);
+        assert_eq!(stats(&map, "top.txt", 'b'), (1, 100, 100));
+        assert_eq!(
+            stats(&map, "d/e/n\u{e4}me/f\u{fc}\u{df}.txt", 'a'),
+            (1, 100, 100)
+        );
+    }
+
+    #[test]
+    fn same_subtree_is_walked_once_per_path_not_per_snapshot() {
+        // r1 holds "d" at two paths; r2 repeats r1, so nothing is re-read.
+        let fake = Fake::default();
+        fake.put("d", vec![("f.txt", file('a'))]);
+        fake.put("r1", vec![("a", dir("d")), ("b", dir("d"))]);
+        let mut graph = VisitGraph::default();
+        let mut map = DedupMap::new();
+        walk_one(&fake, "r1", 100, &mut graph, &mut map).unwrap();
+        let nodes = graph.nodes.len();
+        assert_eq!(nodes, 3);
+        walk_one(&fake, "r1", 200, &mut graph, &mut map).unwrap();
+        assert_eq!(graph.nodes.len(), nodes);
+        apply_skipped_visits(&graph, &mut map);
+        assert_eq!(stats(&map, "a/f.txt", 'a'), (2, 100, 200));
+        assert_eq!(stats(&map, "b/f.txt", 'a'), (2, 100, 200));
+        assert_ne!(graph.lookup("d", "a"), graph.lookup("d", "b"));
+    }
+
+    #[test]
     fn unreadable_tree_is_not_marked_visited() {
         let fake = Fake::default();
         fake.put("r1", vec![("bad", dir("late"))]);
