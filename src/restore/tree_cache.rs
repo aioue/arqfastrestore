@@ -15,21 +15,37 @@
 //! redb is ACID. A partial/interrupted first run leaves a valid, partially
 //! populated cache. The next run will hit for already-walked trees and miss for
 //! the rest, resuming transparently.
+//!
+//! ## Write batching
+//! A durable redb commit is a full flush (about 5 ms on macOS), so committing
+//! once per tree made a cold walk of 81k trees take 7 minutes. [`TreeCache::put`]
+//! therefore commits with `Durability::None` (visible to `get` immediately, but
+//! not yet on disk) and makes everything durable with one flushing commit every
+//! [`DURABLE_EVERY`] puts, on [`TreeCache::flush`] and on drop. After a crash
+//! the newest entries may be missing, which for a cache only costs a re-read.
 
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use anyhow::{Context, Result};
-use redb::{Database, TableDefinition};
+use redb::{Database, Durability, TableDefinition};
 use tracing::warn;
 
 use crate::format::arq7::Tree;
 
 const TREE_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("trees");
 
+/// Number of non-durable puts after which one durable commit persists them all.
+///
+/// Bounds how much redb keeps in memory (non-durable commits do not free pages)
+/// and how many entries a crash can lose.
+const DURABLE_EVERY: usize = 2000;
+
 /// Persistent disk-backed cache of parsed [`Tree`] structs.
 pub struct TreeCache {
     db: Database,
+    /// Puts committed with `Durability::None` since the last durable commit.
+    unflushed: AtomicUsize,
     /// Number of cache hits during this session.
     hits: AtomicUsize,
     /// Number of cache misses during this session.
@@ -45,6 +61,7 @@ impl TreeCache {
             .with_context(|| format!("opening tree cache at {}", path.display()))?;
         Ok(Self {
             db,
+            unflushed: AtomicUsize::new(0),
             hits: AtomicUsize::new(0),
             misses: AtomicUsize::new(0),
         })
@@ -70,10 +87,12 @@ impl TreeCache {
 
     fn put_inner(&self, tree_id: &str, tree: &Tree) -> Result<()> {
         let encoded = bitcode::serialize(tree).context("serializing tree for cache")?;
-        let txn = self
+        let mut txn = self
             .db
             .begin_write()
             .context("beginning cache write transaction")?;
+        // No flush here: see "Write batching" in the module docs.
+        txn.set_durability(Durability::None);
         {
             let mut table = txn.open_table(TREE_TABLE).context("opening tree table")?;
             table
@@ -81,6 +100,28 @@ impl TreeCache {
                 .context("inserting tree into cache")?;
         }
         txn.commit().context("committing cache write transaction")?;
+        if self.unflushed.fetch_add(1, Ordering::Relaxed) + 1 >= DURABLE_EVERY {
+            self.flush()?;
+        }
+        Ok(())
+    }
+
+    /// Make every entry written so far durable (one flushing commit).
+    ///
+    /// Call after a walk; also runs on drop. A durable commit persists all
+    /// earlier non-durable commits, so an empty transaction is enough. Safe to
+    /// call from several threads: redb serialises write transactions.
+    pub fn flush(&self) -> Result<()> {
+        // Reset first so concurrent puts arriving during the commit count
+        // towards the next batch rather than being forgotten.
+        if self.unflushed.swap(0, Ordering::Relaxed) == 0 {
+            return Ok(());
+        }
+        let txn = self
+            .db
+            .begin_write()
+            .context("beginning cache flush transaction")?;
+        txn.commit().context("committing cache flush transaction")?;
         Ok(())
     }
 
@@ -119,6 +160,7 @@ impl TreeCache {
         }
         txn.commit()
             .context("committing cache batch write transaction")?;
+        self.unflushed.store(0, Ordering::Relaxed);
         Ok(())
     }
 
@@ -155,6 +197,7 @@ impl TreeCache {
         }
         txn.commit()
             .context("committing cache raw batch write transaction")?;
+        self.unflushed.store(0, Ordering::Relaxed);
         Ok(())
     }
 
@@ -168,6 +211,14 @@ impl TreeCache {
         }
         let hit_pct = (hits * 100) / total;
         eprintln!("tree_cache.hits={hits} misses={misses} hit_pct={hit_pct}");
+    }
+}
+
+impl Drop for TreeCache {
+    fn drop(&mut self) {
+        if let Err(e) = self.flush() {
+            warn!("tree cache final flush failed: {e:#}");
+        }
     }
 }
 
@@ -228,6 +279,55 @@ mod tests {
         // Re-open — data should survive
         let cache2 = TreeCache::open(&path).unwrap();
         assert!(cache2.get("key1").is_some());
+    }
+
+    #[test]
+    fn many_puts_persist_after_drop_and_flush() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("cache.redb");
+        let n = DURABLE_EVERY * 2 + 17; // crosses the periodic durable commit twice
+        {
+            let cache = TreeCache::open(&path).unwrap();
+            for i in 0..n {
+                cache.put(&format!("k{i}"), &make_tree());
+                // Visible on the same handle immediately, flushed or not.
+                assert!(cache.get(&format!("k{i}")).is_some());
+            }
+        }
+        let cache = TreeCache::open(&path).unwrap();
+        for i in 0..n {
+            assert!(cache.get(&format!("k{i}")).is_some(), "k{i} lost");
+        }
+        // Explicit flush is idempotent and leaves data readable.
+        cache.put("extra", &make_tree());
+        cache.flush().unwrap();
+        cache.flush().unwrap();
+        assert!(cache.get("extra").is_some());
+    }
+
+    #[test]
+    fn concurrent_puts_are_all_kept() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("cache.redb");
+        {
+            let cache = TreeCache::open(&path).unwrap();
+            std::thread::scope(|s| {
+                for t in 0..4 {
+                    let cache = &cache;
+                    s.spawn(move || {
+                        for i in 0..100 {
+                            cache.put(&format!("t{t}-{i}"), &make_tree());
+                        }
+                    });
+                }
+            });
+        }
+        let cache = TreeCache::open(&path).unwrap();
+        for t in 0..4 {
+            for i in 0..100 {
+                assert!(cache.get(&format!("t{t}-{i}")).is_some());
+            }
+        }
     }
 
     #[test]

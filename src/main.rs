@@ -339,6 +339,30 @@ enum BackupFormat {
     Unencrypted,
 }
 
+/// Derive keys with `password`, which may hold several candidates.
+///
+/// `--password-file` with more than one line is passed around as the lines
+/// joined with commas (the form `scan` and `restore-from-csv` split and try in
+/// turn). The single-plan commands used the joined string as one password, so
+/// a two-line password file always failed with "wrong password?". The whole
+/// string is tried first, so a password that itself contains a comma still
+/// works; then each comma-separated candidate. The error of the first attempt
+/// is returned when none matches.
+fn first_matching_password<K>(password: &str, derive: impl Fn(&str) -> Result<K>) -> Result<K> {
+    let first_err = match derive(password) {
+        Ok(keys) => return Ok(keys),
+        Err(e) => e,
+    };
+    if password.contains(',') {
+        for candidate in password.split(',').map(str::trim).filter(|c| !c.is_empty()) {
+            if let Ok(keys) = derive(candidate) {
+                return Ok(keys);
+            }
+        }
+    }
+    Err(first_err)
+}
+
 /// Detect the backup format by checking for known key files.
 ///
 /// Priority:
@@ -350,8 +374,8 @@ fn detect_format(backup_path: &Path, password: &str) -> Result<BackupFormat> {
     if arq7_key_path.exists() {
         let dat = std::fs::read(&arq7_key_path)
             .with_context(|| format!("reading {}", arq7_key_path.display()))?;
-        let keys =
-            Arq7Keys::from_dat(&dat, password).context("deriving keys from encryptedkeyset.dat")?;
+        let keys = first_matching_password(password, |pw| Arq7Keys::from_dat(&dat, pw))
+            .context("deriving keys from encryptedkeyset.dat")?;
         return Ok(BackupFormat::Arq7(keys));
     }
 
@@ -359,8 +383,8 @@ fn detect_format(backup_path: &Path, password: &str) -> Result<BackupFormat> {
     if arq5_key_path.exists() {
         let dat = std::fs::read(&arq5_key_path)
             .with_context(|| format!("reading {}", arq5_key_path.display()))?;
-        let keys =
-            Arq5Keys::from_dat(&dat, password).context("deriving keys from encryptionv2.dat")?;
+        let keys = first_matching_password(password, |pw| Arq5Keys::from_dat(&dat, pw))
+            .context("deriving keys from encryptionv2.dat")?;
         return Ok(BackupFormat::Arq5(keys));
     }
 
@@ -368,8 +392,13 @@ fn detect_format(backup_path: &Path, password: &str) -> Result<BackupFormat> {
 }
 
 fn main() -> Result<()> {
+    // Without RUST_LOG the default filter shows errors only, which hid every
+    // `warn!` (unreadable trees, records and blobs that were skipped). A restore
+    // tool must not skip data silently, so warnings are on unless RUST_LOG says
+    // otherwise.
+    let log_filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("warn"));
     tracing_subscriber::fmt()
-        .with_env_filter(EnvFilter::from_default_env())
+        .with_env_filter(log_filter)
         .with_writer(std::io::stderr)
         .init();
 
@@ -682,6 +711,11 @@ fn main() -> Result<()> {
             }
             if !rep.is_clean() {
                 std::process::exit(2);
+            }
+            // The verification itself finished and is printed above, but the
+            // damage CSV the user asked for does not exist: not a success.
+            if rep.report_write_failed() {
+                bail!("the --report file could not be written");
             }
             Ok(())
         }
@@ -1066,6 +1100,15 @@ fn restore_from_csv(
         );
     }
 
+    fail_if_items_failed(&stats)?;
+    // A row the user marked for restore that was found nowhere is a failed
+    // restore of that file, so it must not end with exit status 0 either.
+    if !not_found.is_empty() {
+        bail!(
+            "{} file(s) from the CSV were not found in any snapshot",
+            not_found.len()
+        );
+    }
     Ok(())
 }
 
@@ -1265,7 +1308,7 @@ fn restore_arq7(
     );
     let stats = engine.restore(record)?;
     print_restore_stats(&stats, dry_run);
-    Ok(())
+    fail_if_items_failed(&stats)
 }
 
 // ---------------------------------------------------------------------------
@@ -1370,7 +1413,7 @@ fn restore_arq5(
     );
     let stats = engine.restore(record)?;
     print_restore_stats(&stats, dry_run);
-    Ok(())
+    fail_if_items_failed(&stats)
 }
 
 // ---------------------------------------------------------------------------
@@ -1902,6 +1945,20 @@ fn open_tree_cache(
     }
 }
 
+/// Turn failed items into a non-zero exit status.
+///
+/// Everything that could be restored has been restored and the statistics are
+/// printed by now; this only makes sure a script checking `$?` (or a person
+/// reading the last line) cannot take a partial restore for a complete one.
+/// `restore` and `restore-from-csv` used to exit 0 here while `restore-path`
+/// failed.
+fn fail_if_items_failed(stats: &RestoreStats) -> Result<()> {
+    if stats.files_failed > 0 {
+        bail!("{} item(s) failed to restore", stats.files_failed);
+    }
+    Ok(())
+}
+
 /// Print restore completion statistics.
 fn print_restore_stats(stats: &RestoreStats, dry_run: bool) {
     let label = if dry_run {
@@ -2163,7 +2220,10 @@ fn parse_record_selector(s: &str) -> Result<RecordSelector> {
         return Ok(RecordSelector::Latest);
     }
     if let Some(t) = s.strip_prefix("before:") {
-        return Ok(RecordSelector::Before(parse_rfc3339(t)?));
+        // Record timestamps are whole seconds. "Strictly before 12:50:00.9"
+        // includes a record at 12:50:00, so a fractional instant rounds up.
+        let (secs, has_fraction) = parse_rfc3339_parts(t)?;
+        return Ok(RecordSelector::Before(secs + u64::from(has_fraction)));
     }
     if let Some(t) = s.strip_prefix("near:") {
         return Ok(RecordSelector::Near(parse_rfc3339(t)?));
@@ -2226,8 +2286,25 @@ fn format_rfc3339(ts: u64) -> String {
     )
 }
 
-/// Parse `YYYY-MM-DDTHH:MM:SS[.frac](Z|+HH:MM|-HH:MM)` to Unix seconds.
+/// Parse `YYYY-MM-DDTHH:MM:SS[.frac](Z|+HH:MM|-HH:MM)` to Unix seconds
+/// (the fraction is dropped).
 fn parse_rfc3339(s: &str) -> Result<u64> {
+    parse_rfc3339_parts(s).map(|(secs, _)| secs)
+}
+
+/// Number of days in `month` (1-12) of `year` in the Gregorian calendar.
+fn days_in_month(year: i64, month: i64) -> i64 {
+    match month {
+        4 | 6 | 9 | 11 => 30,
+        2 if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) => 29,
+        2 => 28,
+        _ => 31,
+    }
+}
+
+/// Like [`parse_rfc3339`], also reporting whether a non-zero fraction of a
+/// second was present.
+fn parse_rfc3339_parts(s: &str) -> Result<(u64, bool)> {
     let err = || anyhow::anyhow!("invalid RFC 3339 time '{s}' (want e.g. 2026-11-01T12:50:00Z)");
     let b = s.as_bytes();
     if b.len() < 20
@@ -2250,13 +2327,18 @@ fn parse_rfc3339(s: &str) -> Result<u64> {
         num(14, 16)?,
         num(17, 19)?,
     );
-    if !(1..=12).contains(&mo) || !(1..=31).contains(&d) || h > 23 || mi > 59 || sec > 60 {
+    // A day that does not exist (2026-02-31) used to be accepted and silently
+    // became a date in the following month.
+    if !(1..=12).contains(&mo) || d < 1 || d > days_in_month(y, mo) || h > 23 || mi > 59 || sec > 60
+    {
         return Err(err());
     }
     let mut i = 19;
+    let mut has_fraction = false;
     if b.get(i) == Some(&b'.') {
         i += 1;
-        while b.get(i).is_some_and(u8::is_ascii_digit) {
+        while let Some(digit) = b.get(i).filter(|c| c.is_ascii_digit()) {
+            has_fraction |= *digit != b'0';
             i += 1;
         }
     }
@@ -2271,7 +2353,8 @@ fn parse_rfc3339(s: &str) -> Result<u64> {
         _ => return Err(err()),
     };
     let t = days_from_civil(y, mo, d) * 86400 + h * 3600 + mi * 60 + sec - offset;
-    u64::try_from(t).map_err(|_| err())
+    let secs = u64::try_from(t).map_err(|_| err())?;
+    Ok((secs, has_fraction))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2325,7 +2408,10 @@ fn restore_path_arq7(
     let cache = open_tree_cache(no_cache, cache_path, verbose)?;
 
     let reader = storage::BlobReader::new(storage_arc.clone(), decrypt.clone());
-    let items = restore::collect_path_items(
+    // Unreadable subtrees under the requested folder are counted, not fatal:
+    // the rest of the folder is still restored and the count ends up in
+    // `files_failed`, which fails the command below.
+    let found = restore::collect_path_items(
         &reader,
         root_loc,
         rel_path,
@@ -2334,6 +2420,7 @@ fn restore_path_arq7(
         &indicatif::ProgressBar::hidden(),
         &parse_tree,
     )?;
+    let items = found.items;
     for it in &items {
         println!(
             "  {} ({} bytes){}",
@@ -2353,12 +2440,9 @@ fn restore_path_arq7(
         parse_tree,
         pack_concurrency,
     );
-    let stats = engine.restore_items(items)?;
+    let stats = engine.restore_items_with_tree_failures(items, found.tree_failures)?;
     print_restore_stats(&stats, dry_run);
-    if stats.files_failed > 0 {
-        bail!("{} item(s) failed to restore", stats.files_failed);
-    }
-    Ok(())
+    fail_if_items_failed(&stats)
 }
 
 /// Select the backup record matching the given timestamp, or the most recent
@@ -2438,6 +2522,64 @@ mod tests {
         assert_eq!(pick("before:1970-01-01T00:01:40Z"), None); // strictly before 100
         assert_eq!(pick("near:1970-01-01T00:02:30Z"), Some(100)); // tie -> earlier
         assert!(parse_record_selector("soon").is_err());
+        // A fractional instant rounds up: a record at 00:01:40 is before 00:01:40.9.
+        assert_eq!(pick("before:1970-01-01T00:01:40.9Z"), Some(100));
+        assert_eq!(pick("before:1970-01-01T00:01:40.000Z"), None);
+    }
+
+    #[test]
+    fn rfc3339_rejects_days_that_do_not_exist() {
+        assert!(parse_rfc3339("2026-02-31T00:00:00Z").is_err());
+        assert!(parse_rfc3339("2026-02-29T00:00:00Z").is_err());
+        assert!(parse_rfc3339("2026-04-31T00:00:00Z").is_err());
+        assert!(parse_rfc3339("2026-01-00T00:00:00Z").is_err());
+        assert!(parse_rfc3339("2028-02-29T00:00:00Z").is_ok()); // leap year
+        assert!(parse_rfc3339("2000-02-29T00:00:00Z").is_ok()); // divisible by 400
+        assert!(parse_rfc3339("2100-02-29T00:00:00Z").is_err()); // divisible by 100 only
+    }
+
+    #[test]
+    fn first_matching_password_tries_whole_string_then_candidates() {
+        let accept = |good: &'static str| {
+            move |pw: &str| -> Result<String> {
+                if pw == good {
+                    Ok(pw.to_owned())
+                } else {
+                    bail!("wrong password: {}", pw.len())
+                }
+            }
+        };
+        // A two-line password file arrives joined with a comma.
+        assert_eq!(
+            first_matching_password("old,new", accept("new")).unwrap(),
+            "new"
+        );
+        // A password that itself contains a comma is tried whole first.
+        assert_eq!(
+            first_matching_password("a,b", accept("a,b")).unwrap(),
+            "a,b"
+        );
+        assert_eq!(
+            first_matching_password("solo", accept("solo")).unwrap(),
+            "solo"
+        );
+        // No match: the error is the one from the first (whole-string) attempt.
+        let err = first_matching_password("x,yy", accept("zzz")).unwrap_err();
+        assert_eq!(err.to_string(), "wrong password: 4");
+    }
+
+    #[test]
+    fn failed_items_fail_the_command() {
+        let mut stats = RestoreStats {
+            files_restored: 5,
+            dirs_created: 1,
+            bytes_written: 10,
+            files_failed: 0,
+        };
+        assert!(fail_if_items_failed(&stats).is_ok());
+        stats.files_failed = 2;
+        let err = fail_if_items_failed(&stats).unwrap_err();
+        assert_eq!(err.to_string(), "2 item(s) failed to restore");
     }
 
     #[test]

@@ -18,11 +18,15 @@
 //!
 //! - **Same blob_sha** → one CSV row.  `first_seen`/`last_seen` span the
 //!   earliest/latest snapshots containing this exact content.  `snapshot_count`
-//!   is the total.  `sources` is a deduplicated, comma-separated list of
-//!   backup UUIDs that hold this blob.
+//!   is the exact number of snapshots that contained it.  `sources` is a
+//!   deduplicated, semicolon-separated list of backup UUIDs that hold this blob.
 //!
 //! - **Same path, different blob_sha** → separate rows (content changed
 //!   between snapshots).
+//!
+//! - **Empty files** (no data blobs, size 0) are emitted with an empty
+//!   `blob_sha`.  `restore-from-csv` matches an empty `blob_sha` by path alone
+//!   and the restore engine writes a zero-byte file for a node without blobs.
 //!
 //! The output CSV has an empty `action` column for the user to fill in:
 //!   `restore` / `skip` / `latest` / `largest` / `all`
@@ -34,6 +38,20 @@
 //! `--filter '*.mov,*.mp4,*.jpg'` will only emit rows for files whose name
 //! matches one of those patterns.  If `--filter` is omitted, all files are
 //! included.
+//!
+//! ## Exact counts without re-reading trees
+//!
+//! A tree identifier depends only on a directory's content, so an unchanged
+//! directory has the same identifier in every snapshot.  Re-reading it would
+//! cost storage I/O, so each (tree identifier, path) node is walked only the
+//! first time it is reached within a backup folder.  Every later snapshot that
+//! reaches an already-walked node records a *skipped visit* on it (count plus
+//! earliest/latest snapshot time) and does not descend.  After the folder's
+//! last snapshot the skipped visits are pushed down the in-memory node graph
+//! (parents before children) onto the file rows, which makes `snapshot_count`,
+//! `first_seen` and `last_seen` exact.  The path is part of the node key so the
+//! same content at a second path (a copied or renamed directory) is walked too,
+//! from the tree cache rather than from storage.
 //!
 //! ## Memory optimizations
 //!
@@ -52,7 +70,7 @@
 //! - **jemalloc**: declared in `main.rs`; returns freed pages to the OS
 //!   aggressively, avoiding glibc arena growth during millions of small allocs.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -111,6 +129,10 @@ impl StringPool {
 // Public API
 // ---------------------------------------------------------------------------
 
+/// Header row of the scan CSV.  `restore-from-csv` finds columns by name, so
+/// the order here is for humans.
+pub(crate) const CSV_HEADER: &str = "source_root,computer_name,backup_name,path,size_bytes,mtime,blob_sha,sources,first_seen,last_seen,snapshot_count,path_count,sha_count,action";
+
 /// Configuration for a scan run.
 pub struct ScanConfig {
     /// Root path of the backup storage (parent of all plan UUID directories).
@@ -155,6 +177,9 @@ type Sha256 = [u8; 32];
 /// so `into_iter()` at materialization time gives us ownership without cloning.
 /// All repeated metadata strings are stored as `u16` indices into a `StringPool`.
 struct Accum {
+    /// Stable index of this row, assigned on insert.  The visit graph refers to
+    /// rows by this `u32` instead of by (path, sha) key.
+    row_id: u32,
     size_bytes: u64,
     mtime_sec: i64,
     /// Interned index into `StringPool` for the `source_root` value.
@@ -169,6 +194,139 @@ struct Accum {
     first_seen: u64,
     last_seen: u64,
     snapshot_count: usize,
+}
+
+/// Fingerprint stored for a file with no data blobs (an empty file).  Written
+/// to the CSV as an empty `blob_sha`; a real SHA never is all zeros.
+const EMPTY_FILE_SHA: Sha256 = [0u8; 32];
+
+/// Visits of a node (or of an ancestor) that were skipped because the node had
+/// already been walked: how many, and the earliest and latest snapshot time.
+#[derive(Clone, Copy, Default)]
+struct Skips {
+    count: u32,
+    min_ts: u64,
+    max_ts: u64,
+}
+
+impl Skips {
+    fn record(&mut self, ts: u64) {
+        self.merge(Skips {
+            count: 1,
+            min_ts: ts,
+            max_ts: ts,
+        });
+    }
+
+    fn merge(&mut self, other: Skips) {
+        if other.count == 0 {
+            return;
+        }
+        if self.count == 0 {
+            *self = other;
+            return;
+        }
+        self.count += other.count;
+        self.min_ts = self.min_ts.min(other.min_ts);
+        self.max_ts = self.max_ts.max(other.max_ts);
+    }
+}
+
+/// One directory (tree identifier at a path) walked for a backup folder.
+///
+/// Memory per node: 24 bytes of `Skips`, 4 of depth, two `Vec` headers (48),
+/// plus 4 bytes per direct file row and per child edge.  The key (tree id and
+/// path strings) lives in `VisitGraph::index`.
+struct VisitNode {
+    /// Number of path components; a child is always one deeper than its parent.
+    depth: u32,
+    /// Rows of the files directly in this directory that passed the filter.
+    files: Vec<u32>,
+    /// Subdirectory nodes reached through this directory.
+    children: Vec<u32>,
+    /// Visits that found this node already walked.
+    own_skips: Skips,
+}
+
+/// The directories walked for one backup folder, keyed by (tree id, path).
+#[derive(Default)]
+struct VisitGraph {
+    /// tree id → (path, node index).  A tree id is normally at one or two
+    /// paths, so the inner list is searched linearly; this avoids building an
+    /// owned `(String, String)` key just to look a node up.
+    index: HashMap<String, Vec<(String, u32)>>,
+    nodes: Vec<VisitNode>,
+}
+
+impl VisitGraph {
+    fn lookup(&self, tree_id: &str, path: &str) -> Option<u32> {
+        self.index
+            .get(tree_id)?
+            .iter()
+            .find(|(p, _)| p == path)
+            .map(|&(_, idx)| idx)
+    }
+
+    fn insert(&mut self, tree_id: &str, path: &str, depth: u32) -> u32 {
+        let idx = self.nodes.len() as u32;
+        self.nodes.push(VisitNode {
+            depth,
+            files: Vec::new(),
+            children: Vec::new(),
+            own_skips: Skips::default(),
+        });
+        self.index
+            .entry(tree_id.to_owned())
+            .or_default()
+            .push((path.to_owned(), idx));
+        idx
+    }
+}
+
+/// Push every node's skipped visits down onto the file rows below it.
+///
+/// A skipped node's descendants were not walked in that snapshot, and a node is
+/// reached at most once per snapshot, so each snapshot is counted exactly once
+/// per row.  Nodes are processed parents-before-children by depth; a node can
+/// have several parents (the same subdirectory under two versions of its parent
+/// directory) and then inherits from all of them, which is still exact because
+/// each snapshot reached it through exactly one.
+///
+/// Temporary memory: one 24-byte `Skips` per node plus a 4-byte order entry.
+/// Rows that were never walked (a tree that failed to read) have no node and
+/// are not counted for that snapshot.
+fn apply_skipped_visits(graph: &VisitGraph, dedup: &mut HashMap<(String, Sha256), Accum>) {
+    if graph.nodes.iter().all(|n| n.own_skips.count == 0) {
+        return;
+    }
+    let mut rows: Vec<Option<&mut Accum>> = (0..dedup.len()).map(|_| None).collect();
+    for accum in dedup.values_mut() {
+        let slot = accum.row_id as usize;
+        rows[slot] = Some(accum);
+    }
+
+    let mut inherited = vec![Skips::default(); graph.nodes.len()];
+    let mut order: Vec<u32> = (0..graph.nodes.len() as u32).collect();
+    order.sort_unstable_by_key(|&i| graph.nodes[i as usize].depth);
+
+    for idx in order {
+        let node = &graph.nodes[idx as usize];
+        let mut total = inherited[idx as usize];
+        total.merge(node.own_skips);
+        if total.count == 0 {
+            continue;
+        }
+        for &row_id in &node.files {
+            if let Some(accum) = rows[row_id as usize].as_deref_mut() {
+                accum.snapshot_count += total.count as usize;
+                accum.first_seen = accum.first_seen.min(total.min_ts);
+                accum.last_seen = accum.last_seen.max(total.max_ts);
+            }
+        }
+        for &child in &node.children {
+            inherited[child as usize].merge(total);
+        }
+    }
 }
 
 /// One deduplicated output row.
@@ -211,10 +369,7 @@ pub fn run_scan<W: Write>(
     };
 
     // Write CSV header — source_root first per user request.
-    writeln!(
-        out,
-        "source_root,computer_name,backup_name,path,size_bytes,mtime,blob_sha,sources,first_seen,last_seen,snapshot_count,path_count,sha_count,action"
-    )?;
+    writeln!(out, "{CSV_HEADER}")?;
 
     // Incremental dedup map: (path, Sha256) → Accum.
     // Merging happens inline as each file is visited — no Vec<Observation>.
@@ -231,7 +386,9 @@ pub fn run_scan<W: Write>(
             .get(folder_uuid.as_str())
             .cloned()
             .unwrap_or_default();
-        let mut visited_trees: HashSet<String> = HashSet::new();
+        // Reset per folder: nodes are only shared between snapshots of one
+        // folder, and the skipped visits are applied once the folder is done.
+        let mut graph = VisitGraph::default();
         for record in records {
             snap_idx += 1;
             if !is_tty {
@@ -281,6 +438,7 @@ pub fn run_scan<W: Write>(
                 &blob_reader,
                 &root_loc,
                 "",
+                0,
                 parse_tree,
                 config.tree_cache.as_deref(),
                 folder_uuid,
@@ -292,7 +450,7 @@ pub fn run_scan<W: Write>(
                 &mut dedup,
                 &mut pool,
                 &mut pending_cache_bytes,
-                &mut visited_trees,
+                &mut graph,
             );
 
             if let Err(e) = collect_result {
@@ -309,6 +467,8 @@ pub fn run_scan<W: Write>(
                 cache.put_batch_raw(&pending_cache_bytes);
             }
         }
+
+        apply_skipped_visits(&graph, &mut dedup);
     }
 
     if is_tty {
@@ -335,7 +495,11 @@ pub fn run_scan<W: Write>(
                 path,
                 size_bytes: a.size_bytes,
                 mtime: format_ts(a.mtime_sec),
-                blob_sha: hex::encode(sha),
+                blob_sha: if sha == EMPTY_FILE_SHA {
+                    String::new()
+                } else {
+                    hex::encode(sha)
+                },
                 sources: uuid_strs.join(";"),
                 first_seen: a.first_seen,
                 last_seen: a.last_seen,
@@ -389,11 +553,16 @@ pub fn run_scan<W: Write>(
 /// Recursively walk a tree blob, merging file metadata directly into the
 /// deduplication map.  No intermediate `Vec` is allocated — each observation
 /// is merged in-place and then discarded.
+///
+/// Returns the graph node of this directory, whether it was walked now or had
+/// been walked for an earlier snapshot (then only a skipped visit is recorded
+/// and nothing below it is read).
 #[allow(clippy::too_many_arguments)]
 fn collect_into_map(
     blob_reader: &BlobReader,
     tree_loc: &BlobLoc,
     path_prefix: &str,
+    depth: u32,
     parse_tree: &TreeParseFn,
     tree_cache: Option<&TreeCache>,
     backup_uuid: &str,
@@ -405,22 +574,24 @@ fn collect_into_map(
     map: &mut HashMap<(String, Sha256), Accum>,
     pool: &mut StringPool,
     pending_cache_bytes: &mut Vec<(String, Vec<u8>)>,
-    visited_trees: &mut HashSet<String>,
-) -> Result<()> {
+    graph: &mut VisitGraph,
+) -> Result<u32> {
     // Read and parse the tree blob — check cache first.
     let tree_id = &tree_loc.identifier;
     // Only skip if we have already *successfully* walked this tree.  We must
     // not cache the id before the walk completes: if reading fails (e.g. a
     // missing object file), a later snapshot may supply the same tree_id from
     // a healthy blob, and we must not skip it.
-    if visited_trees.contains(tree_id) {
-        return Ok(());
+    //
+    // The node is keyed by path as well as tree id: identical content at
+    // another path is a different node (and is walked, from the cache).
+    if let Some(idx) = graph.lookup(tree_id, path_prefix) {
+        graph.nodes[idx as usize].own_skips.record(snapshot_ts);
+        return Ok(idx);
     }
     let tree = if let Some(cache) = tree_cache
         && let Some(cached) = cache.get(tree_id)
     {
-        // Mark as visited only after we confirm we can get the tree.
-        visited_trees.insert(tree_id.clone());
         cached
     } else {
         let tree_bytes = blob_reader
@@ -428,9 +599,6 @@ fn collect_into_map(
             .with_context(|| format!("reading tree blob {tree_id}"))?;
         let parsed =
             (parse_tree)(&tree_bytes).with_context(|| format!("parsing tree blob {tree_id}"))?;
-        // Mark as visited only after successful read+parse so that a failed
-        // attempt does not permanently block future snapshots with the same id.
-        visited_trees.insert(tree_id.clone());
         // Serialize eagerly to bytes and queue for batch write.
         // This lets us drop the Tree struct immediately instead of cloning it
         // into a Vec<(String, Tree)> that holds the whole snapshot in memory.
@@ -442,6 +610,9 @@ fn collect_into_map(
         }
         parsed
     };
+    // Mark as visited only after successful read+parse so that a failed
+    // attempt does not permanently block future snapshots with the same id.
+    let node_idx = graph.insert(tree_id, path_prefix, depth);
 
     for (name, node) in tree.nodes {
         if node.deleted {
@@ -456,11 +627,12 @@ fn collect_into_map(
 
         if node.is_tree {
             // Recurse into subdirectory.
-            if let Some(ref subtree_loc) = node.tree_blob_loc
-                && let Err(e) = collect_into_map(
+            if let Some(ref subtree_loc) = node.tree_blob_loc {
+                match collect_into_map(
                     blob_reader,
                     subtree_loc,
                     &item_path,
+                    depth + 1,
                     parse_tree,
                     tree_cache,
                     backup_uuid,
@@ -472,14 +644,15 @@ fn collect_into_map(
                     map,
                     pool,
                     pending_cache_bytes,
-                    visited_trees,
-                )
-            {
-                warn!("scan: error walking subtree '{item_path}': {e:#}");
+                    graph,
+                ) {
+                    Ok(child_idx) => graph.nodes[node_idx as usize].children.push(child_idx),
+                    Err(e) => warn!("scan: error walking subtree '{item_path}': {e:#}"),
+                }
             }
         } else {
             // File node: merge into the dedup map immediately.
-            if let Some(sha) = primary_blob_sha(&node)
+            if let Some(sha) = file_fingerprint(&node)
                 && passes_filter(&name, filter)
             {
                 let source_root_idx = pool.intern(source_root);
@@ -487,7 +660,10 @@ fn collect_into_map(
                 let backup_name_idx = pool.intern(backup_name);
                 let uuid_idx = pool.intern(backup_uuid);
 
+                // Row ids are dense: the next id is the current row count.
+                let next_row_id = map.len() as u32;
                 let entry = map.entry((item_path, sha)).or_insert_with(|| Accum {
+                    row_id: next_row_id,
                     size_bytes: node.item_size,
                     mtime_sec: node.mtime_sec,
                     source_root_idx,
@@ -509,11 +685,26 @@ fn collect_into_map(
                 if !entry.uuid_idxs.contains(&uuid_idx) {
                     entry.uuid_idxs.push(uuid_idx);
                 }
+                // Added memory: 4 bytes per row in the node's file list, plus
+                // a 4-byte `row_id` in each `Accum`.
+                graph.nodes[node_idx as usize].files.push(entry.row_id);
             }
         }
     }
 
-    Ok(())
+    Ok(node_idx)
+}
+
+/// Fingerprint used as the dedup key of a file node: its primary blob SHA, or
+/// [`EMPTY_FILE_SHA`] for a zero-byte file that has no data blobs.
+///
+/// A node with no blobs but a non-zero size is not an empty file (the tree is
+/// damaged or the format unknown), so it is still left out.
+fn file_fingerprint(node: &Node) -> Option<Sha256> {
+    if node.data_blob_locs.is_empty() && node.item_size == 0 {
+        return Some(EMPTY_FILE_SHA);
+    }
+    primary_blob_sha(node)
 }
 
 /// Extract the SHA-256 fingerprint of the primary data blob as `[u8; 32]`.
@@ -587,7 +778,7 @@ fn glob_match_chars(p: &[char], t: &[char]) -> bool {
 // ---------------------------------------------------------------------------
 
 /// Write one CSV row, quoting fields that contain commas or quotes.
-fn write_csv_row<W: Write>(out: &mut W, row: &ScanRow) -> Result<()> {
+pub(crate) fn write_csv_row<W: Write>(out: &mut W, row: &ScanRow) -> Result<()> {
     writeln!(
         out,
         "{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
@@ -727,6 +918,7 @@ mod tests {
             let uuid_idx = pool.intern(uuid);
             let key = ("a/b.txt".to_string(), sha);
             let entry = map.entry(key).or_insert_with(|| Accum {
+                row_id: 0,
                 size_bytes: 100,
                 mtime_sec: 1000,
                 source_root_idx,
@@ -770,6 +962,7 @@ mod tests {
             let uuid_idx = pool.intern("UUID1");
             let key = ("doc.psd".to_string(), sha);
             map.entry(key).or_insert_with(|| Accum {
+                row_id: 0,
                 size_bytes: size,
                 mtime_sec: ts as i64,
                 source_root_idx,
@@ -879,5 +1072,363 @@ mod tests {
             ..Default::default()
         };
         assert!(primary_blob_sha(&node).is_none());
+    }
+
+    // -----------------------------------------------------------------------
+    // Visit graph: exact counts over unchanged / copied directories
+    // -----------------------------------------------------------------------
+
+    use crate::format::arq7::{BackupRecord, Tree};
+    use crate::storage::Storage;
+    use tempfile::tempdir;
+
+    /// Storage that fails every read: tests put every tree in the cache, so a
+    /// read means the scan went to storage when it should not have.
+    struct FailStorage;
+
+    impl Storage for FailStorage {
+        fn read(&self, path: &str) -> Result<Vec<u8>> {
+            anyhow::bail!("unexpected storage read of {path}")
+        }
+        fn list(&self, _path: &str) -> Result<Vec<String>> {
+            Ok(Vec::new())
+        }
+        fn exists(&self, _path: &str) -> Result<bool> {
+            Ok(false)
+        }
+    }
+
+    fn loc(id: &str) -> BlobLoc {
+        BlobLoc {
+            identifier: id.to_string(),
+            is_packed: false,
+            is_large_pack: false,
+            relative_path: None,
+            offset: 0,
+            length: 0,
+            stretch_encryption_key: false,
+            compression_type: 0,
+            is_arq5_pack_entry: false,
+        }
+    }
+
+    /// A file whose data blob id is `c` repeated 64 times.
+    fn file(c: char) -> Node {
+        Node {
+            data_blob_locs: vec![loc(&c.to_string().repeat(64))],
+            item_size: 1,
+            ..Node::default()
+        }
+    }
+
+    fn dir(tree_id: &str) -> Node {
+        Node {
+            is_tree: true,
+            tree_blob_loc: Some(loc(tree_id)),
+            ..Node::default()
+        }
+    }
+
+    fn put(cache: &TreeCache, id: &str, nodes: Vec<(&str, Node)>) {
+        cache.put(
+            id,
+            &Tree {
+                version: 2,
+                nodes: nodes.into_iter().map(|(n, v)| (n.to_string(), v)).collect(),
+            },
+        );
+    }
+
+    type DedupMap = HashMap<(String, Sha256), Accum>;
+
+    fn walk_one(
+        cache: &TreeCache,
+        root_id: &str,
+        ts: u64,
+        graph: &mut VisitGraph,
+        map: &mut DedupMap,
+    ) -> Result<u32> {
+        let reader = BlobReader::new(Arc::new(FailStorage), None);
+        let parse: TreeParseFn = Arc::new(|_| anyhow::bail!("parse_tree must not be called"));
+        let mut pool = StringPool::new();
+        let mut pending = Vec::new();
+        collect_into_map(
+            &reader,
+            &loc(root_id),
+            "",
+            0,
+            &parse,
+            Some(cache),
+            "UUID1",
+            "/src",
+            "pc",
+            "backup",
+            ts,
+            None,
+            map,
+            &mut pool,
+            &mut pending,
+            graph,
+        )
+    }
+
+    /// Walk `(timestamp, root tree id)` snapshots of one folder, oldest first.
+    fn walk(cache: &TreeCache, snapshots: &[(u64, &str)]) -> DedupMap {
+        let mut graph = VisitGraph::default();
+        let mut map = DedupMap::new();
+        for &(ts, root) in snapshots {
+            walk_one(cache, root, ts, &mut graph, &mut map).unwrap();
+        }
+        apply_skipped_visits(&graph, &mut map);
+        map
+    }
+
+    /// `(snapshot_count, first_seen, last_seen)` of the row for `path` whose
+    /// blob id is `c` repeated.
+    fn stats(map: &DedupMap, path: &str, c: char) -> (usize, u64, u64) {
+        let sha = primary_blob_sha(&file(c)).unwrap();
+        let a = map
+            .get(&(path.to_string(), sha))
+            .unwrap_or_else(|| panic!("no row for {path}"));
+        (a.snapshot_count, a.first_seen, a.last_seen)
+    }
+
+    #[test]
+    fn unchanged_subdirectory_counts_every_snapshot() {
+        let dir_ = tempdir().unwrap();
+        let cache = TreeCache::open(&dir_.path().join("t.redb")).unwrap();
+        put(&cache, "deep", vec![("deep.txt", file('b'))]);
+        put(
+            &cache,
+            "stable",
+            vec![("f.txt", file('a')), ("sub", dir("deep"))],
+        );
+        for (root, c) in [("r1", '1'), ("r2", '2'), ("r3", '3')] {
+            put(
+                &cache,
+                root,
+                vec![("changing.txt", file(c)), ("stable", dir("stable"))],
+            );
+        }
+        let map = walk(&cache, &[(100, "r1"), (200, "r2"), (300, "r3")]);
+        assert_eq!(stats(&map, "stable/f.txt", 'a'), (3, 100, 300));
+        // Two levels below the skipped node: only reachable through inheritance.
+        assert_eq!(stats(&map, "stable/sub/deep.txt", 'b'), (3, 100, 300));
+        assert_eq!(stats(&map, "changing.txt", '2'), (1, 200, 200));
+        assert_eq!(map.len(), 5);
+    }
+
+    #[test]
+    fn directory_changing_in_one_snapshot_gives_each_version_its_count() {
+        let dir_ = tempdir().unwrap();
+        let cache = TreeCache::open(&dir_.path().join("t.redb")).unwrap();
+        put(&cache, "d1", vec![("f.txt", file('a'))]);
+        put(&cache, "d2", vec![("f.txt", file('b'))]);
+        put(&cache, "r1", vec![("dir", dir("d1"))]);
+        put(&cache, "r2", vec![("dir", dir("d2"))]);
+        put(&cache, "r3", vec![("dir", dir("d1"))]);
+        // Snapshot 4 has exactly snapshot 3's root: the root itself is skipped.
+        let map = walk(
+            &cache,
+            &[(100, "r1"), (200, "r2"), (300, "r3"), (400, "r3")],
+        );
+        assert_eq!(stats(&map, "dir/f.txt", 'a'), (3, 100, 400));
+        assert_eq!(stats(&map, "dir/f.txt", 'b'), (1, 200, 200));
+    }
+
+    #[test]
+    fn same_directory_content_at_two_paths_gives_rows_for_both() {
+        let dir_ = tempdir().unwrap();
+        let cache = TreeCache::open(&dir_.path().join("t.redb")).unwrap();
+        put(&cache, "d", vec![("f.txt", file('a'))]);
+        put(&cache, "r1", vec![("a", dir("d")), ("b", dir("d"))]);
+        put(&cache, "r2", vec![("a", dir("d")), ("c", dir("d"))]);
+        let map = walk(&cache, &[(100, "r1"), (200, "r2")]);
+        assert_eq!(stats(&map, "a/f.txt", 'a'), (2, 100, 200));
+        assert_eq!(stats(&map, "b/f.txt", 'a'), (1, 100, 100));
+        assert_eq!(stats(&map, "c/f.txt", 'a'), (1, 200, 200));
+        assert_eq!(map.len(), 3);
+    }
+
+    #[test]
+    fn subdirectory_shared_by_two_parent_versions_inherits_from_both() {
+        // sub is walked in snapshot 1, skipped via the other parent version in
+        // snapshot 2 (own skip) and via parent version 1 in snapshot 3
+        // (inherited skip): 3 snapshots in total.
+        let dir_ = tempdir().unwrap();
+        let cache = TreeCache::open(&dir_.path().join("t.redb")).unwrap();
+        put(&cache, "sub", vec![("x.txt", file('a'))]);
+        put(&cache, "p1", vec![("m1", file('1')), ("sub", dir("sub"))]);
+        put(&cache, "p2", vec![("m2", file('2')), ("sub", dir("sub"))]);
+        put(&cache, "r1", vec![("p", dir("p1"))]);
+        put(&cache, "r2", vec![("p", dir("p2"))]);
+        put(&cache, "r3", vec![("p", dir("p1")), ("extra", file('9'))]);
+        let map = walk(&cache, &[(100, "r1"), (200, "r2"), (300, "r3")]);
+        assert_eq!(stats(&map, "p/sub/x.txt", 'a'), (3, 100, 300));
+        assert_eq!(stats(&map, "p/m1", '1'), (2, 100, 300));
+        assert_eq!(stats(&map, "p/m2", '2'), (1, 200, 200));
+    }
+
+    #[test]
+    fn unreadable_tree_is_not_marked_visited() {
+        let dir_ = tempdir().unwrap();
+        let cache = TreeCache::open(&dir_.path().join("t.redb")).unwrap();
+        put(&cache, "r1", vec![("bad", dir("late"))]);
+        put(&cache, "r2", vec![("bad", dir("late"))]);
+        let mut graph = VisitGraph::default();
+        let mut map = DedupMap::new();
+        // "late" is in neither cache nor storage: the subtree error is only warned.
+        walk_one(&cache, "r1", 100, &mut graph, &mut map).unwrap();
+        assert!(graph.lookup("late", "bad").is_none());
+        // A healthy copy turns up for snapshot 2 and must be walked.
+        put(&cache, "late", vec![("f.txt", file('a'))]);
+        walk_one(&cache, "r2", 200, &mut graph, &mut map).unwrap();
+        apply_skipped_visits(&graph, &mut map);
+        assert_eq!(stats(&map, "bad/f.txt", 'a'), (1, 200, 200));
+    }
+
+    #[test]
+    fn awkward_file_names_round_trip_through_writer_and_csv_restore_parser() {
+        let names = [
+            "a\"b",
+            "x\"",
+            " lead.txt",
+            "trail.txt ",
+            "with,comma.txt",
+            "line\nbreak.txt",
+            "dir/cr\r\nlf,\"q\".txt",
+        ];
+        let mut out = Vec::new();
+        writeln!(out, "{CSV_HEADER}").unwrap();
+        for name in names {
+            let row = ScanRow {
+                source_root: "/src".to_string(),
+                computer_name: "PC".to_string(),
+                backup_name: "B".to_string(),
+                path: name.to_string(),
+                size_bytes: 1,
+                mtime: "2024-01-01 00:00:00 UTC".to_string(),
+                blob_sha: "ab".repeat(32),
+                sources: "UUID1".to_string(),
+                first_seen: 1,
+                last_seen: 2,
+                snapshot_count: 1,
+                path_count: 1,
+                sha_count: 1,
+                action: "restore".to_string(),
+            };
+            write_csv_row(&mut out, &row).unwrap();
+        }
+        let rows =
+            crate::restore::csv_restore::parse_csv_str(std::str::from_utf8(&out).unwrap()).unwrap();
+        let paths: Vec<&str> = rows.iter().map(|r| r.path.as_str()).collect();
+        assert_eq!(paths, names);
+        assert!(rows.iter().all(|r| r.blob_sha == "ab".repeat(32)));
+    }
+
+    // -----------------------------------------------------------------------
+    // Empty files
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn empty_file_fingerprint_needs_zero_size() {
+        let empty = Node::default();
+        assert_eq!(file_fingerprint(&empty), Some(EMPTY_FILE_SHA));
+        let sized_without_blobs = Node {
+            item_size: 5,
+            ..Node::default()
+        };
+        assert!(file_fingerprint(&sized_without_blobs).is_none());
+        assert_eq!(file_fingerprint(&file('a')), primary_blob_sha(&file('a')));
+    }
+
+    #[test]
+    fn empty_files_are_emitted_with_empty_sha_and_restorable_from_csv() {
+        use crate::restore::csv_restore::{UuidContext, items_from_csv};
+
+        let dir_ = tempdir().unwrap();
+        let cache = Arc::new(TreeCache::open(&dir_.path().join("t.redb")).unwrap());
+        put(
+            &cache,
+            "r1",
+            vec![
+                ("empty1.txt", Node::default()),
+                ("sub", dir("s")),
+                ("full.txt", file('a')),
+            ],
+        );
+        put(&cache, "s", vec![("empty2.txt", Node::default())]);
+        let record = BackupRecord {
+            timestamp: 100,
+            root_tree_blob_loc: Some(loc("r1")),
+            local_path: "/src".to_string(),
+            arq_version: "arq7".to_string(),
+            is_complete: true,
+        };
+        let parse: TreeParseFn = Arc::new(|_| anyhow::bail!("parse_tree must not be called"));
+        let config = ScanConfig {
+            storage_root: dir_.path().to_path_buf(),
+            storage_root_map: HashMap::new(),
+            decrypt_map: HashMap::new(),
+            parse_tree: parse.clone(),
+            parse_tree_map: HashMap::new(),
+            filter: None,
+            files_only: false,
+            tree_cache: Some(cache.clone()),
+        };
+        let mut out = Vec::new();
+        run_scan(
+            &config,
+            &[(
+                "UUID1".to_string(),
+                "/src".to_string(),
+                vec![record.clone()],
+            )],
+            &HashMap::new(),
+            &mut out,
+        )
+        .unwrap();
+
+        // Mark every row for restore (the action column is last and empty).
+        let text = String::from_utf8(out).unwrap();
+        let mut lines = text.lines();
+        let mut csv = format!("{}\n", lines.next().unwrap());
+        for line in lines {
+            csv.push_str(&format!("{line}restore\n"));
+        }
+        assert!(!csv.contains(&"0".repeat(64)), "zero sha leaked: {csv}");
+        let empty_rows: Vec<&str> = csv.lines().filter(|l| l.contains("empty")).collect();
+        assert_eq!(empty_rows.len(), 2, "two empty files stay separate rows");
+        // ...,mtime,blob_sha,sources,... : blob_sha cell is empty.
+        assert!(empty_rows.iter().all(|l| l.contains(",,UUID1,")), "{csv}");
+
+        let csv_path = dir_.path().join("scan.csv");
+        std::fs::write(&csv_path, &csv).unwrap();
+        let mut contexts = HashMap::new();
+        contexts.insert(
+            "UUID1".to_string(),
+            UuidContext {
+                storage_root: dir_.path().to_path_buf(),
+                decrypt: None,
+                parse_tree: parse,
+                records: vec![record],
+            },
+        );
+        let dest = dir_.path().join("restore");
+        let (items, not_found) = items_from_csv(&csv_path, &dest, &contexts, Some(&cache)).unwrap();
+        assert!(not_found.is_empty(), "{not_found:?}");
+        let mut dests: Vec<_> = items
+            .iter()
+            .filter(|i| i.node.data_blob_locs.is_empty())
+            .map(|i| i.dest_path.strip_prefix(&dest).unwrap().to_path_buf())
+            .collect();
+        dests.sort();
+        assert_eq!(
+            dests,
+            vec![
+                std::path::PathBuf::from("empty1.txt"),
+                std::path::PathBuf::from("sub/empty2.txt")
+            ]
+        );
     }
 }

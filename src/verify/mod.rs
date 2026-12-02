@@ -430,8 +430,34 @@ pub struct AffectedFile {
     pub packs: Vec<String>,
     /// Every damaged blob of this file has an intact copy elsewhere.
     pub recoverable_from_copies: bool,
+    /// Damaged blobs of this path across every record, sorted and deduplicated.
+    /// `kinds` and `packs` are derived from exactly this set, so merging only needs
+    /// the union of all three; the CSV writer looks each blob up on its own.
     #[serde(skip)]
     blobs: Vec<u32>,
+}
+
+/// Sort and deduplicate in place.
+fn sort_dedup<T: Ord>(v: &mut Vec<T>) {
+    v.sort_unstable();
+    v.dedup();
+}
+
+impl AffectedFile {
+    /// Union of the damage of `other` into `self` for the same path. Kinds, packs and
+    /// blobs are sorted and deduplicated so the result does not depend on merge
+    /// order. `recoverable_from_copies` is a per-blob property, so the union is
+    /// recoverable only if both halves are.
+    fn union_damage(&mut self, other: AffectedFile) {
+        self.blobs.extend(other.blobs);
+        sort_dedup(&mut self.blobs);
+        self.kinds.extend(other.kinds);
+        sort_dedup(&mut self.kinds);
+        self.packs.extend(other.packs);
+        sort_dedup(&mut self.packs);
+        self.recoverable_from_copies &= other.recoverable_from_copies;
+        self.newest_record = self.newest_record.max(other.newest_record);
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -457,9 +483,19 @@ pub struct VerifyReport {
     pub bad_packs: Vec<PackReport>,
     pub affected_files: Vec<AffectedFile>,
     pub records: Vec<RecordReport>,
+    /// Why the `--report` CSV could not be written at the end of the run (the
+    /// verification itself still completed). Absent from the JSON when None.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub report_error: Option<String>,
 }
 
 impl VerifyReport {
+    /// True when the `--report` CSV was requested but could not be written. This
+    /// does not affect [`Self::is_clean`]; the caller should still exit non-zero.
+    pub fn report_write_failed(&self) -> bool {
+        self.report_error.is_some()
+    }
+
     pub fn is_clean(&self) -> bool {
         self.blobs_bad == 0
             && self.trees_broken == 0
@@ -523,21 +559,54 @@ fn record_error_counts(raw: &[u8]) -> (Option<u64>, Option<u64>) {
     (None, None)
 }
 
-fn collect_record_paths(plan_dir: &Path) -> Vec<PathBuf> {
+/// Every `.backuprecord` under `<plan>/backupfolders/*/backuprecords/*/`.
+///
+/// A listing error is fatal: swallowing it would shrink the set of records and let a
+/// half-mounted volume or a failing disk verify "clean" having checked nothing. The
+/// only tolerated gap is a backup folder without a `backuprecords` directory, which
+/// is what a folder that never completed a backup looks like.
+fn collect_record_paths(plan_dir: &Path) -> Result<Vec<PathBuf>> {
+    fn list(dir: &Path) -> Result<Vec<PathBuf>> {
+        let mut out = Vec::new();
+        for entry in std::fs::read_dir(dir).with_context(|| format!("list {}", dir.display()))? {
+            out.push(
+                entry
+                    .with_context(|| format!("list {}", dir.display()))?
+                    .path(),
+            );
+        }
+        Ok(out)
+    }
+    // Stray files (such as .DS_Store) sit next to the directories; skip those, but
+    // not a directory whose metadata cannot be read.
+    fn is_dir(p: &Path) -> Result<bool> {
+        Ok(std::fs::metadata(p)
+            .with_context(|| format!("stat {}", p.display()))?
+            .is_dir())
+    }
+
     let mut out = Vec::new();
-    let Ok(folders) = std::fs::read_dir(plan_dir.join("backupfolders")) else {
-        return out;
-    };
-    for folder in folders.flatten() {
-        let Ok(prefixes) = std::fs::read_dir(folder.path().join("backuprecords")) else {
+    for folder in list(&plan_dir.join("backupfolders"))? {
+        if !is_dir(&folder)? {
             continue;
-        };
-        for prefix in prefixes.flatten() {
-            let Ok(files) = std::fs::read_dir(prefix.path()) else {
+        }
+        let records = folder.join("backuprecords");
+        let prefixes = match list(&records) {
+            Ok(p) => p,
+            Err(e)
+                if e.root_cause()
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound) =>
+            {
                 continue;
-            };
-            for f in files.flatten() {
-                let p = f.path();
+            }
+            Err(e) => return Err(e),
+        };
+        for prefix in prefixes {
+            if !is_dir(&prefix)? {
+                continue;
+            }
+            for p in list(&prefix)? {
                 if p.extension().is_some_and(|e| e == "backuprecord") {
                     out.push(p);
                 }
@@ -545,7 +614,7 @@ fn collect_record_paths(plan_dir: &Path) -> Vec<PathBuf> {
         }
     }
     out.sort();
-    out
+    Ok(out)
 }
 
 fn read_record(path: &Path, keys: &Arq7Keys) -> RecordInfo {
@@ -678,9 +747,25 @@ fn walk_trees(opts: &VerifyOptions, roots: &[BlobLoc], formula: Option<IdFormula
         checked: HashSet::new(),
     };
     let mut frontier: Vec<BlobLoc> = Vec::new();
-    let mut queued: HashSet<String> = HashSet::new();
+    // Every distinct tree LOCATION is read and checked, since a damaged second copy of
+    // a tree that other records reference must not go unnoticed; but a tree's children
+    // are walked once per identifier (see `model.trees`). Keyed by identifier so the
+    // common "already queued" lookup needs no allocation.
+    let mut queued: HashMap<String, Vec<(String, u64, u64)>> = HashMap::new();
+    fn enqueue(queued: &mut HashMap<String, Vec<(String, u64, u64)>>, loc: &BlobLoc) -> bool {
+        let path = loc_path(loc);
+        let locs = queued.entry(loc.identifier.clone()).or_default();
+        if locs
+            .iter()
+            .any(|(p, o, l)| p == path && *o == loc.offset && *l == loc.length)
+        {
+            return false;
+        }
+        locs.push((path.to_owned(), loc.offset, loc.length));
+        true
+    }
     for r in roots {
-        if queued.insert(r.identifier.clone()) {
+        if enqueue(&mut queued, r) {
             frontier.push(r.clone());
         }
     }
@@ -713,6 +798,15 @@ fn walk_trees(opts: &VerifyOptions, roots: &[BlobLoc], formula: Option<IdFormula
                     info.broken = true;
                     model.failures.insert(self_blob, fail);
                 }
+                // A further location of a tree already walked: it passed its checks,
+                // and its children are known, so there is nothing more to do. If the
+                // earlier location was unreadable it left no children, so this copy
+                // takes over.
+                Ok(_)
+                    if model
+                        .trees
+                        .get(&tr.loc.identifier)
+                        .is_some_and(|t| !t.broken) => {}
                 Ok(tree) => {
                     for (name, node) in tree.nodes {
                         if node.deleted {
@@ -724,8 +818,7 @@ fn walk_trees(opts: &VerifyOptions, roots: &[BlobLoc], formula: Option<IdFormula
                             info.subtrees.push((name.clone(), sub.identifier.clone()));
                             // Most subtree references are to trees already queued;
                             // check before cloning the identifier.
-                            if !queued.contains(&sub.identifier) {
-                                queued.insert(sub.identifier.clone());
+                            if enqueue(&mut queued, sub) {
                                 next.push(sub.clone());
                             }
                         }
@@ -749,6 +842,15 @@ fn walk_trees(opts: &VerifyOptions, roots: &[BlobLoc], formula: Option<IdFormula
                         }
                     }
                 }
+            }
+            // Keep the first walked copy; replace it only when it was broken and this
+            // copy parsed. A broken copy never replaces one with known children.
+            if model
+                .trees
+                .get(&tr.loc.identifier)
+                .is_some_and(|t| !t.broken || info.broken)
+            {
+                continue;
             }
             model.trees.insert(tr.loc.identifier.clone(), info);
         }
@@ -933,25 +1035,31 @@ impl Impact<'_> {
         let mut kinds: Vec<FailKind> = Vec::new();
         let mut packs: Vec<String> = Vec::new();
         for b in &bad_blobs {
-            let f = &self.failures[b];
-            if !kinds.contains(&f.kind) {
-                kinds.push(f.kind);
-            }
-            let p: &str = &self.model.interner.blobs[*b as usize].path;
-            if !packs.iter().any(|x| x == p) {
-                packs.push(p.to_owned());
-            }
+            kinds.push(self.failures[b].kind);
+            packs.push(self.model.interner.blobs[*b as usize].path.to_string());
         }
         let recoverable_from_copies = bad_blobs.iter().all(|b| self.copies.contains_key(b));
-        out.entry(path.clone()).or_insert_with(|| AffectedFile {
-            path,
+        sort_dedup(&mut kinds);
+        sort_dedup(&mut packs);
+        let mut blobs = bad_blobs;
+        sort_dedup(&mut blobs);
+        let entry = AffectedFile {
+            path: path.clone(),
             newest_record: record_ts,
             records_affected: 1,
             kinds,
             packs,
             recoverable_from_copies,
-            blobs: bad_blobs,
-        });
+            blobs,
+        };
+        // The same path can be noted twice within one record (a tree reached by two
+        // routes); union the damage, and the record still counts once.
+        match out.get_mut(&path) {
+            Some(e) => e.union_damage(entry),
+            None => {
+                out.insert(path, entry);
+            }
+        }
     }
 }
 
@@ -984,7 +1092,8 @@ fn intact_copies(model: &Model, failures: &HashMap<u32, BlobFailure>) -> HashMap
         .collect()
 }
 
-/// Merge `from` into `into`: counts add up, the newest record wins.
+/// Merge `from` into `into`: record counts add up, the newest record wins and the
+/// damage (blobs, kinds, packs) is the union, whichever side survives the swap.
 fn merge_affected(
     mut into: HashMap<String, AffectedFile>,
     mut from: HashMap<String, AffectedFile>,
@@ -996,7 +1105,7 @@ fn merge_affected(
         match into.get_mut(&k) {
             Some(e) => {
                 e.records_affected += v.records_affected;
-                e.newest_record = e.newest_record.max(v.newest_record);
+                e.union_damage(v);
             }
             None => {
                 into.insert(k, v);
@@ -1010,7 +1119,20 @@ fn merge_affected(
 // Entry point
 // ---------------------------------------------------------------------------
 
+/// Verify the plan. `Err` means the run could not be completed (unlistable record
+/// directories, no records, bad `--latest`, unwritable `--report` path); damage in
+/// the repository is reported through the returned [`VerifyReport`] instead.
 pub fn run(opts: &VerifyOptions) -> Result<VerifyReport> {
+    if opts.latest == Some(0) {
+        anyhow::bail!("--latest must be at least 1");
+    }
+    // Fail fast: a mistyped --report directory should cost seconds, not the hours of
+    // work that precede the CSV write. This is the file the run writes at the end
+    // anyway, so creating (truncating) it now changes nothing in the repository.
+    if let Some(csv) = &opts.report_csv {
+        File::create(csv)
+            .with_context(|| format!("cannot create report file {}", csv.display()))?;
+    }
     let plan = opts
         .plan_dir
         .file_name()
@@ -1025,18 +1147,37 @@ pub fn run(opts: &VerifyOptions) -> Result<VerifyReport> {
     let want_id_check = opts.check_identifier && id_type.is_none_or(|t| t == 2);
 
     // Phase 1
-    let record_paths = collect_record_paths(&opts.plan_dir);
+    let record_paths = collect_record_paths(&opts.plan_dir)?;
+    if record_paths.is_empty() {
+        anyhow::bail!(
+            "no backup records found under {}",
+            opts.plan_dir.join("backupfolders").display()
+        );
+    }
     vlog!("verify: reading {} backup records", record_paths.len());
     let mut records: Vec<RecordInfo> = record_paths
         .par_iter()
         .map(|p| read_record(p, &opts.keys))
         .collect();
-    records.sort_by_key(|r| r.report.timestamp);
     if let Some(n) = opts.latest {
-        let skip = records.len().saturating_sub(n);
-        records.drain(..skip);
-        vlog!("verify: limited to the newest {} records", records.len());
+        // An unreadable record has timestamp 0 only because its real one is unknown;
+        // ranking it by age would drop exactly the records most worth reporting. Apply
+        // the limit to the readable records and always keep the unreadable ones.
+        let (mut readable, mut kept): (Vec<RecordInfo>, Vec<RecordInfo>) = records
+            .into_iter()
+            .partition(|r| r.report.problem.is_none());
+        readable.sort_by_key(|r| r.report.timestamp);
+        let skip = readable.len().saturating_sub(n);
+        readable.drain(..skip);
+        vlog!(
+            "verify: limited to the newest {} readable records, plus {} unreadable records kept",
+            readable.len(),
+            kept.len()
+        );
+        kept.extend(readable);
+        records = kept;
     }
+    records.sort_by_key(|r| r.report.timestamp);
 
     let roots: Vec<BlobLoc> = records.iter().filter_map(|r| r.root.clone()).collect();
 
@@ -1136,9 +1277,17 @@ pub fn run(opts: &VerifyOptions) -> Result<VerifyReport> {
     }
     vlog!("verify: mapped damage to {} affected paths", affected.len());
 
+    // The CSV is written last, after hours of work; a failure here (disk full) must not
+    // discard the verification result, so it is recorded in the report instead.
+    let mut report_error = None;
     if let Some(csv) = &opts.report_csv {
-        write_csv(csv, &model, &failures, &copies, &affected)?;
-        vlog!("verify: CSV written");
+        match write_csv(csv, &model, &failures, &copies, &affected) {
+            Ok(()) => vlog!("verify: CSV written"),
+            Err(e) => {
+                vlog!("verify: could not write report {}: {e:#}", csv.display());
+                report_error = Some(format!("{e:#}"));
+            }
+        }
     }
 
     let records_unreadable = records
@@ -1177,6 +1326,7 @@ pub fn run(opts: &VerifyOptions) -> Result<VerifyReport> {
         bad_packs,
         affected_files: affected.into_values().collect(),
         records: records.into_iter().map(|r| r.report).collect(),
+        report_error,
     })
 }
 
@@ -1314,6 +1464,9 @@ pub fn print_text(r: &VerifyReport, max_files: usize) {
             "DAMAGE FOUND"
         }
     );
+    if let Some(e) = &r.report_error {
+        println!("REPORT NOT WRITTEN: {e}");
+    }
 }
 
 #[cfg(test)]
@@ -1471,18 +1624,21 @@ mod tests {
             .unwrap();
         }
 
-        fn run(&self) -> VerifyReport {
+        fn try_run(&self, latest: Option<usize>, csv: Option<PathBuf>) -> Result<VerifyReport> {
             run(&VerifyOptions {
                 storage_root: self.dir.path().to_path_buf(),
                 plan_dir: self.dir.path().join(PLAN),
                 keys: test_keys(),
                 check_identifier: true,
                 json: false,
-                report_csv: None,
+                report_csv: csv,
                 max_files_printed: 10,
-                latest: None,
+                latest,
             })
-            .unwrap()
+        }
+
+        fn run(&self) -> VerifyReport {
+            self.try_run(None, None).unwrap()
         }
     }
 
@@ -1675,5 +1831,218 @@ mod tests {
             kinds,
             [Some(FailKind::MissingFile), Some(FailKind::MissingFile)]
         );
+    }
+
+    fn affected(
+        path: &str,
+        ts: u64,
+        blobs: &[u32],
+        kinds: &[FailKind],
+        pack: &str,
+    ) -> AffectedFile {
+        AffectedFile {
+            path: path.to_owned(),
+            newest_record: ts,
+            records_affected: 1,
+            kinds: kinds.to_vec(),
+            packs: vec![pack.to_owned()],
+            recoverable_from_copies: true,
+            blobs: blobs.to_vec(),
+        }
+    }
+
+    #[test]
+    fn merge_unions_damage_in_either_order() {
+        let one = |ts, blob, kind, pack, rec| {
+            let mut m = HashMap::new();
+            let mut a = affected("/f", ts, &[blob], &[kind], pack);
+            a.recoverable_from_copies = rec;
+            m.insert("/f".to_owned(), a);
+            m
+        };
+        for flip in [false, true] {
+            let x = one(10, 7, FailKind::HmacMismatch, "p/a", true);
+            let y = one(20, 3, FailKind::OutOfRange, "p/b", false);
+            // Larger map first or second must not matter either.
+            let mut y = y;
+            y.insert(
+                "/g".to_owned(),
+                affected("/g", 1, &[9], &[FailKind::NotArqo], "p/c"),
+            );
+            let merged = if flip {
+                merge_affected(y, x)
+            } else {
+                merge_affected(x, y)
+            };
+            let f = &merged["/f"];
+            assert_eq!(f.blobs, [3, 7]);
+            assert_eq!(f.kinds, [FailKind::OutOfRange, FailKind::HmacMismatch]);
+            assert_eq!(f.packs, ["p/a", "p/b"]);
+            assert_eq!(f.records_affected, 2);
+            assert_eq!(f.newest_record, 20);
+            assert!(!f.recoverable_from_copies);
+            assert_eq!(merged["/g"].blobs, [9]);
+        }
+    }
+
+    #[test]
+    fn same_path_with_different_damaged_blobs_in_two_records_lists_both() {
+        let mut repo = Repo::new();
+        let v1 = repo.packed("blobpacks/bb/B.pack", b"version one", 0);
+        let v2 = repo.packed("blobpacks/bb/B.pack", b"version two", 0);
+        let root1 = repo.packed(
+            "treepacks/aa/T.pack",
+            &tree_bytes(&[("f", None, std::slice::from_ref(&v1))]),
+            0,
+        );
+        let root2 = repo.packed(
+            "treepacks/aa/T.pack",
+            &tree_bytes(&[("f", None, std::slice::from_ref(&v2))]),
+            0,
+        );
+        repo.record(1000, &root1);
+        repo.record(2000, &root2);
+        let pack = repo
+            .files
+            .get_mut(&format!("{PLAN}/blobpacks/bb/B.pack"))
+            .unwrap();
+        pack[(v1.offset + v1.length - 1) as usize] ^= 0xFF;
+        pack[(v2.offset + v2.length - 1) as usize] ^= 0xFF;
+        repo.write();
+        let csv = repo.dir.path().join("r.csv");
+        let r = repo.try_run(None, Some(csv.clone())).unwrap();
+        assert_eq!(r.blobs_bad, 2);
+        assert_eq!(r.affected_files.len(), 1);
+        let a = &r.affected_files[0];
+        assert_eq!(a.blobs.len(), 2);
+        assert_eq!(a.records_affected, 2);
+        let rows = std::fs::read_to_string(csv).unwrap().lines().count();
+        assert_eq!(rows, 3, "header plus one row per damaged blob");
+    }
+
+    #[test]
+    fn missing_backupfolders_is_an_error() {
+        let repo = Repo::new();
+        std::fs::create_dir_all(repo.dir.path().join(PLAN)).unwrap();
+        let e = repo.try_run(None, None).unwrap_err();
+        assert!(format!("{e:#}").contains("backupfolders"), "{e:#}");
+    }
+
+    #[test]
+    fn plan_without_records_is_an_error() {
+        let repo = Repo::new();
+        // A folder that never completed a backup has no backuprecords directory.
+        std::fs::create_dir_all(repo.dir.path().join(PLAN).join("backupfolders/F")).unwrap();
+        let e = repo.try_run(None, None).unwrap_err();
+        assert!(
+            format!("{e:#}").contains("no backup records found"),
+            "{e:#}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_backuprecords_directory_is_an_error() {
+        use std::os::unix::fs::PermissionsExt;
+        let (repo, _, _) = sample_repo();
+        repo.write();
+        let dir = repo
+            .dir
+            .path()
+            .join(PLAN)
+            .join("backupfolders/F/backuprecords");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let readable = std::fs::read_dir(&dir).is_ok();
+        let res = repo.try_run(None, None);
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        if readable {
+            return; // running as root: the mode does not stop the listing
+        }
+        let e = res.unwrap_err();
+        assert!(format!("{e:#}").contains("backuprecords"), "{e:#}");
+    }
+
+    #[test]
+    fn latest_keeps_unreadable_records_and_reports_them() {
+        let (mut repo, _, _) = sample_repo();
+        let root = repo.standalone(b"unused");
+        repo.record(3000, &root);
+        repo.files.insert(
+            format!("{PLAN}/backupfolders/F/backuprecords/00001/4000.backuprecord"),
+            b"garbage".to_vec(),
+        );
+        repo.write();
+        let r = repo.try_run(Some(1), None).unwrap();
+        assert_eq!(r.records_unreadable, 1);
+        assert_eq!(
+            r.records_total, 2,
+            "newest readable plus the unreadable one"
+        );
+        assert!(!r.is_clean());
+    }
+
+    #[test]
+    fn latest_zero_is_an_error() {
+        let (repo, _, _) = sample_repo();
+        repo.write();
+        let e = repo.try_run(Some(0), None).unwrap_err();
+        assert!(format!("{e:#}").contains("--latest must be at least 1"));
+    }
+
+    #[test]
+    fn report_path_in_missing_directory_fails_before_any_work() {
+        let (repo, _, _) = sample_repo();
+        repo.write();
+        let csv = repo.dir.path().join("no/such/dir/report.csv");
+        let e = repo.try_run(None, Some(csv)).unwrap_err();
+        assert!(
+            format!("{e:#}").contains("cannot create report file"),
+            "{e:#}"
+        );
+    }
+
+    #[test]
+    fn clean_run_writes_csv_header() {
+        let (repo, _, _) = sample_repo();
+        repo.write();
+        let csv = repo.dir.path().join("report.csv");
+        let r = repo.try_run(None, Some(csv.clone())).unwrap();
+        assert!(r.is_clean() && !r.report_write_failed());
+        let text = std::fs::read_to_string(csv).unwrap();
+        assert!(text.starts_with("kind,pack,offset,length,identifier,"));
+        let json = serde_json::to_string(&r).unwrap();
+        assert!(!json.contains("report_error"));
+    }
+
+    #[test]
+    fn damaged_second_location_of_a_tree_is_checked() {
+        let mut repo = Repo::new();
+        let f = repo.packed("blobpacks/bb/B.pack", b"file", 0);
+        let dir_bytes = tree_bytes(&[("f", None, std::slice::from_ref(&f))]);
+        let dir_a = repo.packed("treepacks/aa/A.pack", &dir_bytes, 0);
+        let dir_b = repo.packed("treepacks/aa/B.pack", &dir_bytes, 0);
+        assert_eq!(dir_a.identifier, dir_b.identifier);
+        let root1 = repo.packed(
+            "treepacks/aa/T.pack",
+            &tree_bytes(&[("d", Some(&dir_a), &[])]),
+            0,
+        );
+        let root2 = repo.packed(
+            "treepacks/aa/T.pack",
+            &tree_bytes(&[("d", Some(&dir_b), &[])]),
+            0,
+        );
+        repo.record(1000, &root1);
+        repo.record(2000, &root2);
+        let pack = repo
+            .files
+            .get_mut(&format!("{PLAN}/treepacks/aa/B.pack"))
+            .unwrap();
+        pack[(dir_b.offset + dir_b.length - 1) as usize] ^= 0xFF;
+        repo.write();
+        let r = repo.run();
+        assert_eq!(r.blobs_bad, 1, "{:?}", r.failure_samples);
+        assert!(!r.is_clean());
+        assert_eq!(r.blobs_bad_with_intact_copy, 1);
     }
 }

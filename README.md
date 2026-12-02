@@ -9,8 +9,9 @@ Fast, parallel restore tool for [Arq](https://www.arqbackup.com/) backups. Suppo
 - **Sort-by-pack restore** — sorts all files by pack location before restoring, achieving ~1× read amplification (vs 13× naive)
 - **Parallel restore** — configurable pack concurrency via Rayon
 - **Multiple compression formats** — LZ4, zlib/gzip, zstd
-- **Timestamp preservation** — restores mtime/atime from backup metadata
-- **Unix permissions** — restores file modes (owner/group/other rwx + sticky/setuid/setgid)
+- **Timestamp preservation** — restores mtime/atime from backup metadata, for files and directories
+- **Unix permissions** — restores file modes (owner/group/other rwx + sticky/setuid/setgid); directory modes are applied last, so a read-only directory does not block its own contents
+- **Symlinks** — restored as symlinks on Unix
 - **Scan command** — walks all snapshots across all backup sets, emits a deduplicated CSV for review before restoring
 - **Progress bar** — live progress with ETA during restore (suppressed automatically when not a TTY)
 - **Verify command** — read-only integrity check of an Arq 7 repository (HMAC, decrypt, decompress, blob identifier, pack ranges), with a per-file damage report
@@ -67,11 +68,11 @@ same path across 300 snapshots appears as one row, not 300.
 | `path` | File path relative to the backup folder root |
 | `size_bytes` | File size |
 | `mtime` | Last-modified timestamp (UTC) |
-| `blob_sha` | Identifier of the file's first data blob only (used to distinguish versions for `restore-from-csv`); it is not a hash of the whole file |
+| `blob_sha` | Identifier of the file's first data blob only (used to distinguish versions for `restore-from-csv`); it is not a hash of the whole file. Empty for a zero-byte file |
 | `sources` | Semicolon-separated backup UUID(s) containing this file |
 | `first_seen` | Unix timestamp of earliest snapshot with this content |
 | `last_seen` | Unix timestamp of most recent snapshot with this content |
-| `snapshot_count` | Approximate number of snapshots containing this version |
+| `snapshot_count` | Number of snapshots containing this version |
 | `path_count` | How many distinct versions exist for this path (1 = never changed) |
 | `sha_count` | How many paths share this exact content (useful for detecting duplicates) |
 | `action` | Fill this in: `restore` to restore, leave blank to skip |
@@ -139,6 +140,10 @@ arqfastrestore restore \
 | `--no-cache` | Disable persistent tree cache |
 | `--verify` | Check every blob's content against its identifier while restoring; Arq 7 encrypted repos only. HMAC is always checked. Also available on `restore-path` and `restore-from-csv`. The identifier formula is calibrated on the repository's root trees first (same as `verify`); if it cannot be reproduced the identifier check is skipped with a warning instead of failing every file. |
 
+`restore`, `restore-path` and `restore-from-csv` exit with a non-zero status when any
+item failed, a directory tree could not be read, or (for `restore-from-csv`) a marked
+row was found in no snapshot. Everything that could be restored is still restored first.
+
 ### Verify a repository (read-only)
 
 ```bash
@@ -183,7 +188,9 @@ names the copy as `<pack>@<offset>`. This is reporting only; nothing is repaired
 | `--max-files N` | Affected files to print in the text report (default 50) |
 | `--no-identifier-check` | Skip recomputing identifiers |
 
-Exit status: `0` clean, `2` damage found, `1` could not run. A full run reads the
+Exit status: `0` clean, `2` damage found, `1` could not run (this includes no backup
+records found, an unreadable record directory and a `--report` file that cannot be
+written). A full run reads the
 whole repository once, and keeps one in-memory entry per distinct tree and blob
 (several GB of RAM for a multi-million-file repository).
 
@@ -280,7 +287,7 @@ On the first run, arqfastrestore parses every directory tree object from storage
 
 The cache is keyed by content hash, so it automatically stays valid across restores of the same backup. Use `--no-cache` to disable it, or `--cache-path` to relocate it.
 
-Cache writes are batched per snapshot (one `fdatasync` per snapshot rather than per tree object), which avoids the performance cliff of thousands of individual fsync calls during a first-run scan.
+Cache writes are batched: `scan` commits once per snapshot, and the restore commands flush to disk once every 2,000 trees and at the end of the walk, rather than once per tree object. This avoids the performance cliff of thousands of individual fsync calls on a first run.
 
 #### Arq5 snapshot history
 

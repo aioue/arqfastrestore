@@ -13,6 +13,7 @@
 //! parallel — that's where parallelism actually helps since it writes to a
 //! fast local disk.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -36,6 +37,30 @@ pub type TreeParseFn = Arc<dyn Fn(&[u8]) -> Result<Tree> + Send + Sync>;
 /// Global counter for trees parsed (progress feedback during walk phase).
 static TREES_PARSED: AtomicUsize = AtomicUsize::new(0);
 
+/// Trees that could not be read or parsed during a walk.
+///
+/// A failed subtree is skipped (the rest of the walk continues) but its whole
+/// directory content is missing from the restore, so the caller must report it
+/// as a failure rather than let the restore look complete.
+#[derive(Debug, Default, Clone)]
+pub struct TreeFailures {
+    /// Number of trees that failed.
+    pub count: usize,
+    /// Failure category (`tree: <root cause>`) to number of trees.
+    pub categories: HashMap<String, usize>,
+}
+
+impl TreeFailures {
+    /// Record one failed tree.
+    fn record(&mut self, err: &anyhow::Error) {
+        self.count += 1;
+        // The root cause (not the context chain) so categories are not unique
+        // per tree id.
+        let cat = format!("tree: {}", err.root_cause());
+        *self.categories.entry(cat).or_insert(0) += 1;
+    }
+}
+
 /// A file or directory to be restored.
 #[derive(Debug)]
 pub struct RestoreItem {
@@ -58,6 +83,10 @@ pub struct RestoreItem {
 ///
 /// Items are emitted depth-first. Send errors (receiver dropped) cause the
 /// walk to stop early (treated as a warning, not a fatal error).
+///
+/// An error reading or parsing `root_tree_blob_loc` itself is returned as
+/// `Err`. A failing *subtree* is skipped so the rest still restores, and is
+/// counted in the returned [`TreeFailures`].
 pub fn walk_tree(
     blob_reader: &BlobReader,
     root_tree_blob_loc: &BlobLoc,
@@ -66,6 +95,31 @@ pub fn walk_tree(
     tx: &Sender<RestoreItem>,
     pb: &ProgressBar,
     parse_tree: &TreeParseFn,
+) -> Result<TreeFailures> {
+    let mut failures = TreeFailures::default();
+    walk_inner(
+        blob_reader,
+        root_tree_blob_loc,
+        dest_root,
+        cache,
+        tx,
+        pb,
+        parse_tree,
+        &mut failures,
+    )?;
+    Ok(failures)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn walk_inner(
+    blob_reader: &BlobReader,
+    root_tree_blob_loc: &BlobLoc,
+    dest_root: &Path,
+    cache: Option<&TreeCache>,
+    tx: &Sender<RestoreItem>,
+    pb: &ProgressBar,
+    parse_tree: &TreeParseFn,
+    failures: &mut TreeFailures,
 ) -> Result<()> {
     let tree_id = &root_tree_blob_loc.identifier;
 
@@ -110,8 +164,18 @@ pub fn walk_tree(
     // Sequential is better for I/O-bound tree reads (spinning disk, SMB, S3).
     // Parallel random seeks cause disk thrashing and are slower than sequential.
     for (blob_loc, path) in subtrees {
-        if let Err(e) = walk_tree(blob_reader, &blob_loc, &path, cache, tx, pb, parse_tree) {
+        if let Err(e) = walk_inner(
+            blob_reader,
+            &blob_loc,
+            &path,
+            cache,
+            tx,
+            pb,
+            parse_tree,
+            failures,
+        ) {
             warn!("skipping subtree '{path}': {e:#}", path = path.display());
+            failures.record(&e);
         }
     }
 

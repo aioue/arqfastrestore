@@ -27,6 +27,8 @@ use std::sync::mpsc::channel;
 use std::time::Instant;
 
 use anyhow::{Context, Result};
+#[cfg(unix)]
+use filetime::set_symlink_file_times;
 use filetime::{FileTime, set_file_times};
 use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
 use rayon::prelude::*;
@@ -34,7 +36,9 @@ use tracing::{debug, warn};
 
 use crate::format::arq7::BackupRecord;
 use crate::restore::tree_cache::TreeCache;
-use crate::restore::tree_walker::{RestoreItem, TreeParseFn, reset_tree_counter, walk_tree};
+use crate::restore::tree_walker::{
+    RestoreItem, TreeFailures, TreeParseFn, reset_tree_counter, walk_tree,
+};
 use crate::storage::{BlobReader, DecryptFn, Storage};
 
 /// Summary statistics returned from a restore operation.
@@ -42,7 +46,10 @@ pub struct RestoreStats {
     pub files_restored: usize,
     pub dirs_created: usize,
     pub bytes_written: u64,
-    /// Number of items that failed (missing blobs, read errors, etc.).
+    /// Number of items that failed (missing blobs, read errors, etc.), plus
+    /// every directory tree that could not be read or parsed during the walk
+    /// (each such tree hides an unknown number of files). Callers decide the
+    /// exit status from this: non-zero means the restore is incomplete.
     pub files_failed: usize,
 }
 
@@ -105,6 +112,10 @@ impl RestoreEngine {
     /// **Phase 1**: Walk trees (sequential) → collect all [`RestoreItem`]s.
     /// **Phase 2**: Sort by `(pack_path, offset)` → sequential reads per pack.
     /// **Phase 3**: Restore in sorted order with configurable pack concurrency.
+    ///
+    /// Returns `Err` if the record's root tree cannot be read or parsed. A
+    /// subtree that cannot be read is skipped and counted in
+    /// [`RestoreStats::files_failed`] so the rest still restores.
     pub fn restore(&self, record: &BackupRecord) -> Result<RestoreStats> {
         let root_loc = record
             .root_tree_blob_loc
@@ -179,9 +190,17 @@ impl RestoreEngine {
 
         let walk_elapsed = walk_start.elapsed();
 
-        if let Err(e) = walk_res {
-            warn!("tree walk encountered an error: {e:#}");
+        // Make the cache entries written during the walk durable now, rather
+        // than relying only on drop at the end of the whole restore.
+        if let Some(ref c) = self.cache
+            && let Err(e) = c.flush()
+        {
+            warn!("tree cache flush failed: {e:#}");
         }
+
+        // Without the root tree there is nothing to restore: fail loudly
+        // instead of reporting an empty, "successful" restore.
+        let tree_failures = walk_res.context("cannot read the root tree of the backup record")?;
 
         // Collect all items from the channel (walker has finished by now).
         let all_items: Vec<RestoreItem> = rx.into_iter().collect();
@@ -203,7 +222,7 @@ impl RestoreEngine {
             c.print_stats();
         }
 
-        self.restore_items(all_items)
+        self.restore_items_with_tree_failures(all_items, tree_failures)
     }
 
     /// Restore a pre-collected list of [`RestoreItem`]s using the sort-by-pack pipeline.
@@ -212,6 +231,18 @@ impl RestoreEngine {
     /// This is used by `restore --from-csv` where items are collected via a targeted
     /// tree walk rather than a full backup tree traversal.
     pub fn restore_items(&self, all_items: Vec<RestoreItem>) -> Result<RestoreStats> {
+        self.restore_items_with_tree_failures(all_items, TreeFailures::default())
+    }
+
+    /// Like [`restore_items`](Self::restore_items), for callers whose own tree
+    /// walk skipped unreadable subtrees (`restore-path`): the failures are
+    /// added to [`RestoreStats::files_failed`] and the failure categories, and
+    /// reported on stderr.
+    pub fn restore_items_with_tree_failures(
+        &self,
+        all_items: Vec<RestoreItem>,
+        tree_failures: TreeFailures,
+    ) -> Result<RestoreStats> {
         use std::io::IsTerminal;
         let is_tty = std::io::stderr().is_terminal();
         let total_items = all_items.len();
@@ -307,6 +338,8 @@ impl RestoreEngine {
         let pack_idx_atomic = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let pack_idx_ref = &pack_idx_atomic;
 
+        // Directories only get created here; their metadata is applied after
+        // every item is done (see `apply_dir_metadata`).
         let results: Vec<ItemStats> = if pack_concurrency <= 1 {
             // Fully sequential: process one pack group at a time, items within
             // each group also sequential.  Best for spinning / USB storage.
@@ -349,6 +382,12 @@ impl RestoreEngine {
         };
 
         pb_restore.finish_and_clear();
+
+        // Final pass: directory permissions and times, now that nothing is
+        // left to be created inside them.
+        if !dry_run {
+            apply_dir_metadata(&all_items);
+        }
         let restore_elapsed = restore_start.elapsed();
 
         let total_bytes_written = bytes_written_atomic.load(std::sync::atomic::Ordering::Relaxed);
@@ -372,6 +411,17 @@ impl RestoreEngine {
         let mut bytes_written = 0u64;
         let mut files_failed = 0usize;
         let mut failure_counts: HashMap<String, usize> = HashMap::new();
+
+        if tree_failures.count > 0 {
+            eprintln!(
+                "{} directory tree(s) could not be read; their contents were not restored",
+                tree_failures.count
+            );
+            files_failed += tree_failures.count;
+            for (cat, n) in tree_failures.categories {
+                *failure_counts.entry(cat).or_insert(0) += n;
+            }
+        }
 
         for s in results {
             files_restored += s.files;
@@ -482,15 +532,14 @@ fn process_item(item: &RestoreItem, blob_reader: &BlobReader, dry_run: bool) -> 
 
     if item.node.is_tree {
         if !dry_run {
-            // Directory: create the full path.
+            // Directory: create the full path only. Permissions and times are
+            // applied in `apply_dir_metadata` once all items are done: a
+            // read-only directory chmod'ed here would make other workers fail
+            // creating files inside it.
             if let Err(e) = fs::create_dir_all(&item.dest_path) {
                 warn!("failed to create directory {:?}: {e}", item.dest_path);
                 fail!(format!("mkdir: {e}"));
             }
-
-            // Restore Unix permissions if available.
-            #[cfg(unix)]
-            apply_unix_permissions(&item.dest_path, item.node.mac_st_mode);
         }
 
         debug!(
@@ -551,6 +600,31 @@ fn process_item(item: &RestoreItem, blob_reader: &BlobReader, dry_run: bool) -> 
                 failure_category: None,
             }
         } else {
+            // Arq stores a symlink as a node whose data blob is the link
+            // target and whose file type is in `mac_st_mode`.
+            #[cfg(unix)]
+            if is_symlink_mode(item.node.mac_st_mode) {
+                return match restore_symlink(&item.dest_path, &item.node, blob_reader) {
+                    Ok(n) => ItemStats {
+                        files: 1,
+                        dirs: 0,
+                        bytes: n,
+                        failed: 0,
+                        failure_category: None,
+                    },
+                    Err(e) => {
+                        warn!("failed to restore symlink {:?}: {e:#}", item.dest_path);
+                        ItemStats {
+                            files: 0,
+                            dirs: 0,
+                            bytes: 0,
+                            failed: 1,
+                            failure_category: Some(format!("symlink: {e}")),
+                        }
+                    }
+                };
+            }
+
             // Real restore: stream-write each blob chunk directly to a temp file,
             // then rename into place — no full-file accumulation buffer.
             let bytes = match write_file_streaming(
@@ -587,6 +661,109 @@ fn process_item(item: &RestoreItem, blob_reader: &BlobReader, dry_run: bool) -> 
 /// Global counter for generating unique temp-file suffixes.
 static TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// A unique temp path in `parent` (same directory as the target, so the final
+/// rename stays on one filesystem).
+///
+/// The name is fixed-length and independent of the target's name: embedding
+/// the name made temp names exceed the 255-byte limit for files whose own
+/// name was longer than about 230 bytes. The pid keeps two processes
+/// restoring into the same directory apart; the counter keeps threads apart.
+fn tmp_path_in(parent: &std::path::Path) -> PathBuf {
+    let unique = TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    parent.join(format!(
+        ".arqfastrestore_tmp_{}_{}",
+        std::process::id(),
+        unique
+    ))
+}
+
+/// Largest symlink target we accept (Linux/macOS PATH_MAX is 4096).
+#[cfg(unix)]
+const MAX_SYMLINK_TARGET: usize = 4096;
+
+/// `true` when the `S_IFMT` bits of `st_mode` say "symbolic link".
+///
+/// A mode of 0 (missing, e.g. from an adapted node) has no type bits and is
+/// never a symlink.
+#[cfg(unix)]
+fn is_symlink_mode(st_mode: u32) -> bool {
+    (st_mode & 0o170000) == 0o120000
+}
+
+/// Restore a symlink node: read its target from the data blob(s) and create
+/// the link at `dest`, replacing an existing file or symlink there.
+///
+/// The link is created under a temp name and renamed over `dest` so an
+/// existing entry is replaced atomically (like a regular-file restore). The
+/// link itself is never chmod'ed (that would follow it); only its own times
+/// are set. Returns the target length.
+#[cfg(unix)]
+fn restore_symlink(
+    dest: &std::path::Path,
+    node: &crate::format::arq7::Node,
+    blob_reader: &BlobReader,
+) -> Result<u64> {
+    use std::os::unix::ffi::OsStrExt;
+
+    let mut target: Vec<u8> = Vec::new();
+    for (i, loc) in node.data_blob_locs.iter().enumerate() {
+        let chunk = blob_reader
+            .read_blob(loc)
+            .with_context(|| format!("read blob[{i}]"))?;
+        if target.len() + chunk.len() > MAX_SYMLINK_TARGET {
+            anyhow::bail!("target longer than {MAX_SYMLINK_TARGET} bytes");
+        }
+        target.extend_from_slice(&chunk);
+    }
+    if target.is_empty() || target.contains(&0) {
+        anyhow::bail!("target is empty or contains a NUL byte");
+    }
+    let target_path = std::path::Path::new(std::ffi::OsStr::from_bytes(&target));
+
+    let parent = dest.parent().unwrap_or(dest);
+    let tmp_path = tmp_path_in(parent);
+    let res = (|| -> Result<()> {
+        std::os::unix::fs::symlink(target_path, &tmp_path)
+            .with_context(|| format!("create symlink {:?}", tmp_path))?;
+        fs::rename(&tmp_path, dest)
+            .with_context(|| format!("rename {:?} -> {:?}", tmp_path, dest))?;
+        Ok(())
+    })();
+    if let Err(e) = res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+
+    if node.mtime_sec != 0 {
+        let mtime = FileTime::from_unix_time(node.mtime_sec, node.mtime_nsec as u32);
+        if let Err(e) = set_symlink_file_times(dest, mtime, mtime) {
+            warn!("failed to set timestamps on symlink {:?}: {e}", dest);
+        }
+    }
+    Ok(target.len() as u64)
+}
+
+/// Apply permissions and times to every restored directory, deepest first.
+///
+/// Runs after all files are written so a read-only directory (0o555) cannot
+/// block the creation of its own children, and so adding children does not
+/// bump the mtime we restore. Deepest-first means a restricted parent never
+/// blocks the chmod/utimes of a child path.
+fn apply_dir_metadata(items: &[RestoreItem]) {
+    let mut dirs: Vec<&RestoreItem> = items
+        .iter()
+        .filter(|i| i.node.is_tree && i.dest_path.is_dir())
+        .collect();
+    dirs.sort_by_key(|i| std::cmp::Reverse(i.dest_path.components().count()));
+    for item in dirs {
+        // Times first: they do not depend on the mode, and a mode without
+        // write permission cannot hurt `utimes` for the owner anyway.
+        restore_file_times(&item.dest_path, &item.node);
+        #[cfg(unix)]
+        apply_unix_permissions(&item.dest_path, item.node.mac_st_mode);
+    }
+}
+
 /// Write blob chunks for `dest` to a temp file, then rename into place.
 ///
 /// Streams each chunk directly to a `BufWriter` — never holds the full file
@@ -597,12 +774,7 @@ fn write_file_streaming<'a>(
     blob_reader: &BlobReader,
 ) -> Result<u64> {
     let parent = dest.parent().unwrap_or(dest);
-    let unique = TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp_path = parent.join(format!(
-        ".arqfastrestore_tmp_{}_{}",
-        dest.file_name().and_then(|n| n.to_str()).unwrap_or("file"),
-        unique,
-    ));
+    let tmp_path = tmp_path_in(parent);
 
     let written = (|| -> Result<u64> {
         let mut bytes_written: u64 = 0;
@@ -1003,5 +1175,305 @@ mod tests {
             packed_first < standalone_first,
             "packed blobs should sort before standalone"
         );
+    }
+
+    // ------------------------------------------------------------------
+    // Helpers for the directory / symlink / walk tests
+    // ------------------------------------------------------------------
+
+    fn engine_for(
+        storage: MockStorage,
+        dest: &std::path::Path,
+        parse_tree: TreeParseFn,
+        pack_concurrency: usize,
+    ) -> RestoreEngine {
+        RestoreEngine::new(
+            Arc::new(storage),
+            None,
+            dest.to_path_buf(),
+            false,
+            false,
+            None,
+            parse_tree,
+            pack_concurrency,
+        )
+    }
+
+    fn no_parse() -> TreeParseFn {
+        Arc::new(|_: &[u8]| anyhow::bail!("no trees in this test"))
+    }
+
+    // ------------------------------------------------------------------
+    // Test: a read-only directory is chmod'ed only after its children exist
+    // ------------------------------------------------------------------
+
+    #[cfg(unix)]
+    #[test]
+    fn read_only_dir_metadata_applied_after_children() {
+        use std::os::unix::fs::PermissionsExt;
+
+        const MTIME: i64 = 1_600_000_000;
+        for conc in [1usize, 4] {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path().join("out");
+            let ro = root.join("ro");
+
+            let mut storage = MockStorage::new();
+            storage.insert("blobs/f", b"file in ro".to_vec());
+            storage.insert("blobs/g", b"file in sub".to_vec());
+
+            let mut ro_node = dir_node();
+            ro_node.mac_st_mode = 0o40555;
+            ro_node.mtime_sec = MTIME;
+            let mut sub_node = dir_node();
+            sub_node.mtime_sec = MTIME + 5;
+
+            // Children listed before the parent on purpose; many extra files
+            // so the parallel path really interleaves workers.
+            let mut items = vec![
+                RestoreItem {
+                    dest_path: ro.join("sub").join("g.txt"),
+                    node: file_node("blobs/g", 11),
+                },
+                RestoreItem {
+                    dest_path: ro.join("f.txt"),
+                    node: file_node("blobs/f", 10),
+                },
+                RestoreItem {
+                    dest_path: ro.join("sub"),
+                    node: sub_node,
+                },
+                RestoreItem {
+                    dest_path: ro.clone(),
+                    node: ro_node,
+                },
+            ];
+            for n in 0..20 {
+                items.push(RestoreItem {
+                    dest_path: ro.join("sub").join(format!("extra{n}")),
+                    node: file_node("blobs/f", 10),
+                });
+            }
+
+            let engine = engine_for(storage, &root, no_parse(), conc);
+            let stats = engine.restore_items(items).unwrap();
+
+            // Let tempdir cleanup delete the read-only directory, even if an
+            // assertion below fails.
+            struct Unlock(PathBuf);
+            impl Drop for Unlock {
+                fn drop(&mut self) {
+                    let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
+                }
+            }
+            let _unlock = Unlock(ro.clone());
+            assert_eq!(stats.files_failed, 0, "conc={conc}");
+            assert_eq!(fs::read(ro.join("f.txt")).unwrap(), b"file in ro");
+            assert_eq!(fs::read(ro.join("sub/g.txt")).unwrap(), b"file in sub");
+            let meta = fs::metadata(&ro).unwrap();
+            assert_eq!(meta.permissions().mode() & 0o7777, 0o555);
+            let expect = std::time::UNIX_EPOCH + std::time::Duration::from_secs(MTIME as u64);
+            assert_eq!(meta.modified().unwrap(), expect, "ro mtime, conc={conc}");
+            let sub_meta = fs::metadata(ro.join("sub")).unwrap();
+            let expect_sub = expect + std::time::Duration::from_secs(5);
+            assert_eq!(sub_meta.modified().unwrap(), expect_sub, "sub mtime");
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Tests: symlinks
+    // ------------------------------------------------------------------
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_node_restores_as_symlink() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dest = tmp.path().join("skills");
+        // An existing regular file at the destination is replaced.
+        fs::write(&dest, b"old").unwrap();
+
+        let mut storage = MockStorage::new();
+        storage.insert("blobs/link", b"../.agents/skills".to_vec());
+        let reader = BlobReader::new(Arc::new(storage), None);
+
+        let mut node = file_node("blobs/link", 17);
+        node.mac_st_mode = 0o120755;
+        node.mtime_sec = 1_600_000_000;
+        let item = RestoreItem {
+            dest_path: dest.clone(),
+            node,
+        };
+        let stats = process_item(&item, &reader, false);
+
+        assert_eq!(stats.failed, 0);
+        assert_eq!(stats.files, 1);
+        assert_eq!(stats.bytes, 17);
+        assert_eq!(
+            fs::read_link(&dest).unwrap(),
+            std::path::Path::new("../.agents/skills")
+        );
+        let meta = fs::symlink_metadata(&dest).unwrap();
+        assert_eq!(
+            FileTime::from_last_modification_time(&meta),
+            FileTime::from_unix_time(1_600_000_000, 0)
+        );
+        let leftovers: Vec<_> = fs::read_dir(tmp.path()).unwrap().flatten().collect();
+        assert_eq!(leftovers.len(), 1, "temp link left behind: {leftovers:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn regular_and_unset_mode_nodes_are_not_symlinks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut storage = MockStorage::new();
+        storage.insert("blobs/t", b"target-looking".to_vec());
+        let reader = BlobReader::new(Arc::new(storage), None);
+
+        for (name, mode) in [("regular", 0o100644), ("unset", 0)] {
+            let mut node = file_node("blobs/t", 14);
+            node.mac_st_mode = mode;
+            let dest = tmp.path().join(name);
+            let item = RestoreItem {
+                dest_path: dest.clone(),
+                node,
+            };
+            let stats = process_item(&item, &reader, false);
+            assert_eq!(stats.failed, 0);
+            assert!(
+                !fs::symlink_metadata(&dest)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink()
+            );
+            assert_eq!(fs::read(&dest).unwrap(), b"target-looking");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn overlong_symlink_target_is_a_failure() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dest = tmp.path().join("big");
+        let mut storage = MockStorage::new();
+        storage.insert("blobs/long", vec![b'a'; MAX_SYMLINK_TARGET + 1]);
+        let reader = BlobReader::new(Arc::new(storage), None);
+
+        let mut node = file_node("blobs/long", 4097);
+        node.mac_st_mode = 0o120755;
+        let item = RestoreItem {
+            dest_path: dest.clone(),
+            node,
+        };
+        let stats = process_item(&item, &reader, false);
+        assert_eq!(stats.failed, 1);
+        assert_eq!(stats.files, 0);
+        assert!(fs::symlink_metadata(&dest).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_dry_run_writes_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dest = tmp.path().join("l");
+        let mut storage = MockStorage::new();
+        storage.insert("blobs/l", b"x".to_vec());
+        let reader = BlobReader::new(Arc::new(storage), None);
+        let mut node = file_node("blobs/l", 1);
+        node.mac_st_mode = 0o120777;
+        let item = RestoreItem {
+            dest_path: dest.clone(),
+            node,
+        };
+        let stats = process_item(&item, &reader, true);
+        assert_eq!(stats.failed, 0);
+        assert!(fs::symlink_metadata(&dest).is_err());
+    }
+
+    // ------------------------------------------------------------------
+    // Test: temp name does not depend on the file name
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn file_with_250_byte_name_restores() {
+        let tmp = tempfile::tempdir().unwrap();
+        let name = "n".repeat(250);
+        let dest = tmp.path().join(&name);
+        let mut storage = MockStorage::new();
+        storage.insert("blobs/n", b"long name".to_vec());
+        let reader = BlobReader::new(Arc::new(storage), None);
+        let item = RestoreItem {
+            dest_path: dest.clone(),
+            node: file_node("blobs/n", 9),
+        };
+        let stats = process_item(&item, &reader, false);
+        assert_eq!(stats.failed, 0);
+        assert_eq!(fs::read(&dest).unwrap(), b"long name");
+        let entries: Vec<_> = fs::read_dir(tmp.path()).unwrap().flatten().collect();
+        assert_eq!(entries.len(), 1);
+    }
+
+    // ------------------------------------------------------------------
+    // Tests: tree-walk failures reach the stats
+    // ------------------------------------------------------------------
+
+    fn tree_loc(id: &str) -> BlobLoc {
+        simple_blob_loc(id, 0)
+    }
+
+    /// Trees keyed by the blob's own bytes: "root" has a readable and an
+    /// unreadable (missing from storage) subtree plus a top-level file.
+    fn walk_parse() -> TreeParseFn {
+        Arc::new(|bytes: &[u8]| {
+            let tree_node = |id: &str| Node {
+                is_tree: true,
+                tree_blob_loc: Some(tree_loc(id)),
+                ..Default::default()
+            };
+            let nodes = match bytes {
+                b"root" => vec![
+                    ("gone".to_owned(), tree_node("gone")),
+                    ("ok".to_owned(), tree_node("ok")),
+                    ("top.txt".to_owned(), file_node("blobs/top", 3)),
+                ],
+                b"ok" => vec![("x.txt".to_owned(), file_node("blobs/x", 1))],
+                _ => anyhow::bail!("unknown tree"),
+            };
+            Ok(Tree { version: 2, nodes })
+        })
+    }
+
+    fn walk_record() -> BackupRecord {
+        BackupRecord {
+            timestamp: 0,
+            root_tree_blob_loc: Some(tree_loc("root")),
+            local_path: String::new(),
+            arq_version: String::new(),
+            is_complete: true,
+        }
+    }
+
+    #[test]
+    fn missing_subtree_is_counted_and_siblings_restored() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut storage = MockStorage::new();
+        storage.insert("root", b"root".to_vec());
+        storage.insert("ok", b"ok".to_vec());
+        storage.insert("blobs/top", b"top".to_vec());
+        storage.insert("blobs/x", b"x".to_vec());
+
+        let engine = engine_for(storage, tmp.path(), walk_parse(), 1);
+        let stats = engine.restore(&walk_record()).unwrap();
+
+        assert!(stats.files_failed >= 1, "failed={}", stats.files_failed);
+        assert_eq!(stats.files_restored, 2);
+        assert_eq!(fs::read(tmp.path().join("top.txt")).unwrap(), b"top");
+        assert_eq!(fs::read(tmp.path().join("ok/x.txt")).unwrap(), b"x");
+    }
+
+    #[test]
+    fn missing_root_tree_is_an_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let engine = engine_for(MockStorage::new(), tmp.path(), walk_parse(), 1);
+        assert!(engine.restore(&walk_record()).is_err());
     }
 }

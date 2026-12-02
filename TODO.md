@@ -72,8 +72,6 @@ data.
 
 - `Impact::collect` silently stops at depth 512, so deeper damaged files are
   never listed. Count them or raise the cap.
-- Restore: apply directory modes in a final pass, deepest first, so a 0o555
-  directory cannot block its own children.
 - BlobReader pack cache eviction picks an arbitrary entry. Use LRU or oldest
   inserted.
 - Classify HMAC-only damage (stored HMAC bytes damaged, ciphertext intact).

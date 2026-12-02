@@ -14,7 +14,7 @@ use indicatif::ProgressBar;
 
 use crate::format::arq7::BlobLoc;
 use crate::restore::tree_cache::TreeCache;
-use crate::restore::tree_walker::{RestoreItem, TreeParseFn, read_tree, walk_tree};
+use crate::restore::tree_walker::{RestoreItem, TreeFailures, TreeParseFn, read_tree, walk_tree};
 use crate::storage::BlobReader;
 
 /// Split a user-supplied path into components, ignoring empty and `.` parts.
@@ -34,6 +34,16 @@ pub fn split_rel_path(rel_path: &str) -> Result<Vec<&str>> {
     Ok(comps)
 }
 
+/// Result of [`collect_path_items`].
+pub struct PathItems {
+    /// Items to restore (the target, plus descendants for a folder).
+    pub items: Vec<RestoreItem>,
+    /// Subtrees under the requested folder that could not be read; their
+    /// contents are missing from `items`. Pass to
+    /// `RestoreEngine::restore_items_with_tree_failures` so they count as failed.
+    pub tree_failures: TreeFailures,
+}
+
 /// Walk `rel_path` down from `root_loc` and return the items to restore.
 ///
 /// Items land at `dest_root/<rel_path>` (the relative path is preserved so two
@@ -41,6 +51,12 @@ pub fn split_rel_path(rel_path: &str) -> Result<Vec<&str>> {
 /// For a file the result is one item; for a folder it is the folder plus all
 /// descendants. Fails with the names available at the point where the path
 /// stops matching, so a typo or a moved folder is easy to diagnose.
+///
+/// Subtrees under the requested folder that cannot be read are counted in
+/// [`PathItems::tree_failures`] and skipped, so the readable rest can still be
+/// restored (never a silently incomplete list: the caller must pass the count
+/// on). Trees on the way to the requested path and the requested folder's own
+/// tree return `Err`.
 pub fn collect_path_items(
     blob_reader: &BlobReader,
     root_loc: &BlobLoc,
@@ -49,7 +65,7 @@ pub fn collect_path_items(
     cache: Option<&TreeCache>,
     pb: &ProgressBar,
     parse_tree: &TreeParseFn,
-) -> Result<Vec<RestoreItem>> {
+) -> Result<PathItems> {
     let comps = split_rel_path(rel_path)?;
     let mut loc = root_loc.clone();
     let mut dest = dest_root.to_path_buf();
@@ -100,16 +116,23 @@ pub fn collect_path_items(
                     dest_path: dest.clone(),
                     node,
                 };
-                walk_tree(blob_reader, &sub, &dest, cache, &tx, pb, parse_tree)?;
+                let tree_failures =
+                    walk_tree(blob_reader, &sub, &dest, cache, &tx, pb, parse_tree)?;
                 drop(tx);
                 let mut items = vec![dir_item];
                 items.extend(rx);
-                return Ok(items);
+                return Ok(PathItems {
+                    items,
+                    tree_failures,
+                });
             }
-            return Ok(vec![RestoreItem {
-                dest_path: dest,
-                node,
-            }]);
+            return Ok(PathItems {
+                items: vec![RestoreItem {
+                    dest_path: dest,
+                    node,
+                }],
+                tree_failures: TreeFailures::default(),
+            });
         }
 
         if !node.is_tree {
@@ -192,7 +215,7 @@ mod tests {
 
     fn run(path: &str) -> Result<Vec<RestoreItem>> {
         let reader = BlobReader::new(Arc::new(EchoStorage), None);
-        collect_path_items(
+        let found = collect_path_items(
             &reader,
             &loc("root"),
             path,
@@ -200,7 +223,9 @@ mod tests {
             None,
             &ProgressBar::hidden(),
             &parse(),
-        )
+        )?;
+        assert_eq!(found.tree_failures.count, 0);
+        Ok(found.items)
     }
 
     #[test]
@@ -220,6 +245,35 @@ mod tests {
             .collect();
         paths.sort();
         assert_eq!(paths, ["/d/a", "/d/a/b.json", "/d/a/sub", "/d/a/sub/c"]);
+    }
+
+    #[test]
+    fn unreadable_subtree_is_counted_not_dropped() {
+        // "sub" cannot be parsed: the folder restore keeps a/b.json but reports it.
+        let reader = BlobReader::new(Arc::new(EchoStorage), None);
+        let parse: TreeParseFn = Arc::new(|bytes: &[u8]| {
+            if bytes == b"sub" {
+                bail!("corrupt tree");
+            }
+            parse()(bytes)
+        });
+        let found = collect_path_items(
+            &reader,
+            &loc("root"),
+            "a",
+            Path::new("/d"),
+            None,
+            &ProgressBar::hidden(),
+            &parse,
+        )
+        .unwrap();
+        assert_eq!(found.tree_failures.count, 1);
+        assert!(
+            found
+                .items
+                .iter()
+                .any(|i| i.dest_path == Path::new("/d/a/b.json"))
+        );
     }
 
     #[test]
