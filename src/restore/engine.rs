@@ -634,7 +634,7 @@ fn process_item(item: &RestoreItem, blob_reader: &BlobReader, dry_run: bool) -> 
             ) {
                 Ok(n) => n,
                 Err(e) => {
-                    warn!("failed to write {:?}: {e}", item.dest_path);
+                    warn!("failed to write {:?}: {e:#}", item.dest_path);
                     fail!(format!("write: {e}"));
                 }
             };
