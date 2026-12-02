@@ -239,25 +239,36 @@ struct VisitNode {
     own_skips: Skips,
 }
 
+/// The paths at which one tree id was walked, with each path's node index.
+///
+/// Most tree ids are walked at a single path, so that case stores just the
+/// path; only a tree id seen at several paths (e.g. an empty directory, or the
+/// same content under many parents) gets a hash map.
+enum PathNodes {
+    One(String, u32),
+    Many(HashMap<String, u32>),
+}
+
 /// The directories walked for one backup folder, keyed by (tree id, path).
 #[derive(Default)]
 struct VisitGraph {
-    /// tree id → (path, node index).  A tree id is normally at one or two
-    /// paths, so the inner list is searched linearly; this avoids building an
-    /// owned `(String, String)` key just to look a node up.
-    index: HashMap<String, Vec<(String, u32)>>,
+    /// tree id → paths walked → node index.  Both lookups are hashed and take
+    /// `&str`, and equality is always on the full strings (no hash-only match),
+    /// so a lookup allocates nothing.  Each path string is stored once.
+    index: HashMap<String, PathNodes>,
     nodes: Vec<VisitNode>,
 }
 
 impl VisitGraph {
     fn lookup(&self, tree_id: &str, path: &str) -> Option<u32> {
-        self.index
-            .get(tree_id)?
-            .iter()
-            .find(|(p, _)| p == path)
-            .map(|&(_, idx)| idx)
+        match self.index.get(tree_id)? {
+            PathNodes::One(p, idx) => (p == path).then_some(*idx),
+            PathNodes::Many(m) => m.get(path).copied(),
+        }
     }
 
+    /// Record a newly walked node.  The caller must have found `lookup` empty
+    /// for this (tree id, path); inserting a duplicate would shadow the old node.
     fn insert(&mut self, tree_id: &str, path: &str, depth: u32) -> u32 {
         let idx = self.nodes.len() as u32;
         self.nodes.push(VisitNode {
@@ -266,10 +277,21 @@ impl VisitGraph {
             children: Vec::new(),
             own_skips: Skips::default(),
         });
-        self.index
-            .entry(tree_id.to_owned())
-            .or_default()
-            .push((path.to_owned(), idx));
+        match self.index.get_mut(tree_id) {
+            None => {
+                self.index
+                    .insert(tree_id.to_owned(), PathNodes::One(path.to_owned(), idx));
+            }
+            Some(entry) => {
+                if let PathNodes::One(p, i) = entry {
+                    let first = HashMap::from([(std::mem::take(p), *i)]);
+                    *entry = PathNodes::Many(first);
+                }
+                if let PathNodes::Many(m) = entry {
+                    m.insert(path.to_owned(), idx);
+                }
+            }
+        }
         idx
     }
 }
@@ -720,24 +742,57 @@ fn passes_filter(filename: &str, filter: Option<&str>) -> bool {
 
 /// Minimal glob matching: `*` matches any sequence of characters within a
 /// filename component (no path separator matching), `?` matches one char.
+/// Literal characters compare case-insensitively (Unicode lowercase).
+///
+/// Iterative with single-star backtracking over `Chars` (cheap to clone), so
+/// there is no per-name allocation.
 fn glob_match(pattern: &str, text: &str) -> bool {
-    let p: Vec<char> = pattern.chars().collect();
-    let t: Vec<char> = text.chars().collect();
-    glob_match_chars(&p, &t)
-}
-
-fn glob_match_chars(p: &[char], t: &[char]) -> bool {
-    match (p.first(), t.first()) {
-        (None, None) => true,
-        (Some(&'*'), _) => {
-            // `*` can match zero or more characters.
-            glob_match_chars(&p[1..], t) || (!t.is_empty() && glob_match_chars(p, &t[1..]))
+    let mut p = pattern.chars();
+    let mut t = text.chars();
+    // Position to resume from after the most recent `*`: (pattern after it,
+    // text where the star currently ends).
+    let mut star: Option<(std::str::Chars, std::str::Chars)> = None;
+    loop {
+        let mut pn = p.clone();
+        match pn.next() {
+            Some('*') => {
+                star = Some((pn.clone(), t.clone()));
+                p = pn;
+                continue;
+            }
+            Some('?') => {
+                let mut tn = t.clone();
+                if tn.next().is_some() {
+                    p = pn;
+                    t = tn;
+                    continue;
+                }
+            }
+            Some(pc) => {
+                let mut tn = t.clone();
+                if let Some(tc) = tn.next()
+                    && (pc == tc || pc.to_lowercase().eq(tc.to_lowercase()))
+                {
+                    p = pn;
+                    t = tn;
+                    continue;
+                }
+            }
+            None => {
+                if t.as_str().is_empty() {
+                    return true;
+                }
+            }
         }
-        (Some(&'?'), Some(_)) => glob_match_chars(&p[1..], &t[1..]),
-        (Some(pc), Some(tc)) => {
-            pc.to_lowercase().eq(tc.to_lowercase()) && glob_match_chars(&p[1..], &t[1..])
+        // Mismatch: let the last star swallow one more text character.
+        let Some((sp, st)) = star.as_mut() else {
+            return false;
+        };
+        if st.next().is_none() {
+            return false;
         }
-        _ => false,
+        p = sp.clone();
+        t = st.clone();
     }
 }
 
@@ -847,6 +902,12 @@ mod tests {
     #[test]
     fn glob_no_wildcard_exact_match() {
         assert!(glob_match("readme.txt", "readme.txt"));
+        assert!(glob_match("*a*b", "xaxab"));
+        assert!(!glob_match("*a*b", "xaxa"));
+        assert!(glob_match("*", ""));
+        assert!(glob_match("**.txt", "a.TXT"));
+        assert!(glob_match("caf\u{e9}?", "CAF\u{c9}\u{1f600}"));
+        assert!(!glob_match("?", ""));
         assert!(!glob_match("readme.txt", "readme.md"));
     }
 
